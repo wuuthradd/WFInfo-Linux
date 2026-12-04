@@ -13,6 +13,11 @@
 #include <ctime>
 #include <cstdint>
 #include <cmath>
+#include <cerrno>
+#include <string>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <cairo/cairo.h>
 
@@ -22,16 +27,54 @@
 #include "overlay-blend.vert.inc"
 #include "overlay-blend.frag.inc"
 
-#define CURSOR_FILE "/tmp/wfinfo_cursor"
-
 static int read_cursor_file(int *out_x, int *out_y, int *out_btn,
                             unsigned int *out_seq)
 {
-    FILE *f = fopen(CURSOR_FILE, "r");
-    if (!f) return 0;
-    int n = fscanf(f, "%d %d %d %u", out_x, out_y, out_btn, out_seq);
-    fclose(f);
-    return n >= 3;
+    static const std::string path = []() -> std::string {
+        const char *home = getenv("HOME");
+        return home && *home ? std::string(home) + "/.local/share/WFInfo/cursor" : "";
+    }();
+    if (path.empty()) return 0;
+    int dir = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY);
+    if (dir < 0) return 0;
+    struct stat dir_st{};
+    int fd = -1;
+    if (fstat(dir, &dir_st) == 0 && dir_st.st_uid == geteuid() &&
+        !(dir_st.st_mode & (S_IRWXG | S_IRWXO)))
+        fd = openat(dir, "state", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    close(dir);
+    if (fd < 0) return 0;
+    struct stat st{};
+    char buf[64];
+    ssize_t n = -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+        st.st_size > 0 &&
+        st.st_size < static_cast<off_t>(sizeof(buf)))
+        n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0 || n != st.st_size || buf[n - 1] != '\n' ||
+        memchr(buf, '\0', static_cast<size_t>(n))) return 0;
+    buf[n] = '\0';
+
+    long long values[4];
+    const char *pos = buf;
+    for (int i = 0; i < 4; ++i) {
+        char *end = nullptr;
+        errno = 0;
+        values[i] = strtoll(pos, &end, 10);
+        if (errno == ERANGE || end == pos || *end != (i == 3 ? '\n' : ' '))
+            return 0;
+        pos = end + 1;
+    }
+    if (*pos || values[0] < -1000000 || values[0] > 1000000 ||
+        values[1] < -1000000 || values[1] > 1000000 ||
+        values[2] < 0 || values[2] > 7 || values[3] < 0 || values[3] > UINT32_MAX)
+        return 0;
+    *out_x = static_cast<int>(values[0]);
+    *out_y = static_cast<int>(values[1]);
+    *out_btn = static_cast<int>(values[2]);
+    *out_seq = static_cast<unsigned int>(values[3]);
+    return 1;
 }
 
 /* ---- overlay texture ---- */
@@ -40,7 +83,6 @@ struct OverlayTex {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
-    VkDescriptorSet ds = VK_NULL_HANDLE;
     int width = 0, height = 0;
     int valid = 0;
     int needs_transition = 0;
@@ -49,7 +91,16 @@ struct OverlayTex {
 
 static void destroy_overlay_tex(DeviceData *dd, OverlayTex *tex)
 {
-    if (tex->ds) dd->dt.FreeDescriptorSets(dd->device, dd->blend_ds_pool, 1, &tex->ds);
+    /* Texture mutation/destruction is only allowed after overlay fences complete. */
+    if (tex->view) {
+        for (auto &dr : dd->sc.draws) {
+            auto it = dr.overlay_descriptors.find(tex->view);
+            if (it != dr.overlay_descriptors.end()) {
+                dd->dt.FreeDescriptorSets(dd->device, dr.descriptor_pool, 1, &it->second);
+                dr.overlay_descriptors.erase(it);
+            }
+        }
+    }
     if (tex->view) dd->dt.DestroyImageView(dd->device, tex->view, nullptr);
     if (tex->image) dd->dt.DestroyImage(dd->device, tex->image, nullptr);
     if (tex->memory) dd->dt.FreeMemory(dd->device, tex->memory, nullptr);
@@ -110,16 +161,6 @@ static int ensure_overlay_tex(DeviceData *dd, OverlayTex *tex, int w, int h)
         return -1;
     }
 
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool = dd->blend_ds_pool;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &dd->blend_ds_layout;
-    if (dd->dt.AllocateDescriptorSets(dd->device, &dsai, &tex->ds) != VK_SUCCESS) {
-        destroy_overlay_tex(dd, tex);
-        return -1;
-    }
-
     tex->width = w;
     tex->height = h;
     tex->valid = 1;
@@ -152,12 +193,47 @@ static void upload_overlay_tex(DeviceData *dd, OverlayTex *tex,
     }
 }
 
-static void update_overlay_ds(DeviceData *dd, OverlayTex *tex, VkImageView sc_view)
+/* Allocate and write once per texture/swapchain-image pair. Never rewrite a
+ * descriptor referenced by another image's pending command buffer. */
+static VkDescriptorSet get_overlay_ds(DeviceData *dd, DrawResources &dr,
+                                      OverlayTex *tex, VkImageView sc_view)
 {
+    auto it = dr.overlay_descriptors.find(tex->view);
+    if (it != dr.overlay_descriptors.end())
+        return it->second;
+
+    if (!dr.descriptor_pool) {
+        VkDescriptorPoolSize pool_sizes[2]{};
+        pool_sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        pool_sizes[0].descriptorCount = 128;
+        pool_sizes[1].type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        pool_sizes[1].descriptorCount = 128;
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        dpci.maxSets = 128;
+        dpci.poolSizeCount = 2;
+        dpci.pPoolSizes = pool_sizes;
+        if (dd->dt.CreateDescriptorPool(dd->device, &dpci, nullptr,
+                                        &dr.descriptor_pool) != VK_SUCCESS) {
+            dr.descriptor_pool = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+    }
+
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = dr.descriptor_pool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &dd->blend_ds_layout;
+    if (dd->dt.AllocateDescriptorSets(dd->device, &dsai, &ds) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+
     VkDescriptorImageInfo ov_info{};
     ov_info.sampler = dd->blend_sampler;
     ov_info.imageView = tex->view;
-    ov_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ov_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
     VkDescriptorImageInfo input_info{};
     input_info.imageView = sc_view;
@@ -165,18 +241,20 @@ static void update_overlay_ds(DeviceData *dd, OverlayTex *tex, VkImageView sc_vi
 
     VkWriteDescriptorSet writes[2]{};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[0].dstSet = tex->ds;
+    writes[0].dstSet = ds;
     writes[0].dstBinding = 0;
     writes[0].descriptorCount = 1;
     writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[0].pImageInfo = &ov_info;
     writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[1].dstSet = tex->ds;
+    writes[1].dstSet = ds;
     writes[1].dstBinding = 1;
     writes[1].descriptorCount = 1;
     writes[1].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
     writes[1].pImageInfo = &input_info;
     dd->dt.UpdateDescriptorSets(dd->device, 2, writes, 0, nullptr);
+    dr.overlay_descriptors.emplace(tex->view, ds);
+    return ds;
 }
 
 /* ---- per-overlay textures ---- */
@@ -429,23 +507,6 @@ int composite_init_pipeline(DeviceData *dd)
     }
 
     {
-        VkDescriptorPoolSize pool_sizes[2]{};
-        pool_sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        pool_sizes[0].descriptorCount = 128;
-        pool_sizes[1].type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-        pool_sizes[1].descriptorCount = 128;
-
-        VkDescriptorPoolCreateInfo dpci{};
-        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        dpci.maxSets = 128;
-        dpci.poolSizeCount = 2;
-        dpci.pPoolSizes = pool_sizes;
-        r = dd->dt.CreateDescriptorPool(dd->device, &dpci, nullptr, &dd->blend_ds_pool);
-        if (r != VK_SUCCESS) goto fail_shaders;
-    }
-
-    {
         VkSamplerCreateInfo sci{};
         sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
         sci.magFilter = VK_FILTER_NEAREST;
@@ -493,6 +554,10 @@ void composite_cleanup(DeviceData *dd)
     snapit_cursor_ready = 0;
 
     for (auto &dr : dd->sc.draws) {
+        if (dr.descriptor_pool)
+            dd->dt.DestroyDescriptorPool(dd->device, dr.descriptor_pool, nullptr);
+        dr.descriptor_pool = VK_NULL_HANDLE;
+        dr.overlay_descriptors.clear();
         if (dr.fence) dd->dt.DestroyFence(dd->device, dr.fence, nullptr);
         if (dr.semaphore) dd->dt.DestroySemaphore(dd->device, dr.semaphore, nullptr);
 
@@ -505,7 +570,6 @@ void composite_cleanup(DeviceData *dd)
         if (fb) dd->dt.DestroyFramebuffer(dd->device, fb, nullptr);
 
     if (dd->blend_sampler) dd->dt.DestroySampler(dd->device, dd->blend_sampler, nullptr);
-    if (dd->blend_ds_pool) dd->dt.DestroyDescriptorPool(dd->device, dd->blend_ds_pool, nullptr);
     if (dd->blend_pipeline) dd->dt.DestroyPipeline(dd->device, dd->blend_pipeline, nullptr);
     if (dd->blend_pipeline_hw) dd->dt.DestroyPipeline(dd->device, dd->blend_pipeline_hw, nullptr);
     dd->blend_pipeline = VK_NULL_HANDLE;
@@ -544,16 +608,17 @@ static int sdr_hw_ok(DeviceData *dd)
     return !blend_hdr_flag(dd) && dd->blend_pipeline_hw;
 }
 
-static void draw_overlay(DeviceData *dd, VkCommandBuffer cmd, VkImageView sc_view,
+static void draw_overlay(DeviceData *dd, DrawResources &dr, VkCommandBuffer cmd, VkImageView sc_view,
                           OverlayTex *tex, int ox, int oy, int w, int h,
                           int flags_extra, int tex_off)
 {
     if (!tex->valid || w <= 0 || h <= 0) return;
 
-    update_overlay_ds(dd, tex, sc_view);
+    VkDescriptorSet ds = get_overlay_ds(dd, dr, tex, sc_view);
+    if (!ds) return;
 
     dd->dt.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-        dd->blend_layout, 0, 1, &tex->ds, 0, nullptr);
+        dd->blend_layout, 0, 1, &ds, 0, nullptr);
 
     BlendPC pc{};
     pc.ox = static_cast<float>(ox);
@@ -706,7 +771,7 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
 
     int cx, cy, cbtn;
     unsigned int cseq = 0;
-    if (read_cursor_file(&cx, &cy, &cbtn, &cseq)) {
+    if ((rw.visible || snapit.active) && read_cursor_file(&cx, &cy, &cbtn, &cseq)) {
         rw_cursor_tick(cx, cy, cbtn, cseq);
         snapit_cursor_tick(cx, cy, cbtn);
     }
@@ -746,6 +811,15 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
         cbai.commandBufferCount = count;
         if (dd->dt.AllocateCommandBuffers(dd->device, &cbai, cmds.data()) != VK_SUCCESS)
             return VK_NULL_HANDLE;
+        for (VkCommandBuffer cmd : cmds) {
+            VkResult res = dd->init_loader_data(cmd);
+            if (res != VK_SUCCESS) {
+                layer_log("overlay command buffer loader initialization failed: %d", res);
+                dd->dt.DestroyCommandPool(dd->device, dd->composite_cmd_pool, nullptr);
+                dd->composite_cmd_pool = VK_NULL_HANDLE;
+                return VK_NULL_HANDLE;
+            }
+        }
 
         VkSemaphoreCreateInfo sci{};
         sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -760,7 +834,7 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
     }
 
     DrawResources &dr = dd->sc.draws[sc_idx];
-    if (!dr.cmd) return VK_NULL_HANDLE;
+    if (!dr.cmd || !dr.fence || !dr.semaphore) return VK_NULL_HANDLE;
 
     /* Wait for this image's previous overlay submission to finish */
     VkResult fence_res = dd->dt.WaitForFences(dd->device, 1,
@@ -781,9 +855,44 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
         layer_log("composite fence wait timed out, skipping overlay this frame");
         return VK_NULL_HANDLE;
     }
-    if (fence_res == VK_SUCCESS)
-        dd->composite_completes.fetch_add(1, std::memory_order_release);
-    dd->dt.ResetFences(dd->device, 1, &dr.fence);
+    if (fence_res != VK_SUCCESS) {
+        layer_log("composite fence wait failed (%d)", fence_res);
+        return VK_NULL_HANDLE;
+    }
+    dd->composite_completes.fetch_add(1, std::memory_order_release);
+
+    /* Textures are shared between swapchain images. Only wait for the other
+     * overlay submissions when a texture will be written or replaced. */
+    bool texture_update = (rw.visible && rw.total_w > 0 && (rw_dirty || !rw_texture.valid)) ||
+                          (rw.visible && !rw_cursor_ready) ||
+                          (snapit.active && (!snapit_tint_ready || !snapit_cursor_ready));
+    for (size_t i = 0; i < panels.size() && !texture_update; ++i) {
+        const Panel &p = panels[i];
+        if (p.visible && p.w > 0 && p.h > 0 &&
+            (i >= panel_textures.size() || i >= panel_dirty.size() ||
+             panel_dirty[i] || !panel_textures[i].valid))
+            texture_update = true;
+    }
+    if (texture_update) {
+        std::vector<VkFence> other_fences;
+        for (const auto &other : dd->sc.draws) {
+            if (&other != &dr && other.fence)
+                other_fences.push_back(other.fence);
+        }
+        if (!other_fences.empty()) {
+            VkResult res = dd->dt.WaitForFences(dd->device,
+                static_cast<uint32_t>(other_fences.size()), other_fences.data(),
+                VK_TRUE, 1000000000ULL);
+            if (res != VK_SUCCESS) {
+                if (res == VK_ERROR_DEVICE_LOST)
+                    dd->device_lost.store(1, std::memory_order_release);
+                layer_log("overlay texture fence wait failed (%d), skipping update", res);
+                return VK_NULL_HANDLE;
+            }
+        }
+    }
+    if (dd->dt.ResetFences(dd->device, 1, &dr.fence) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
 
     /* Render + upload dirty panel textures */
     if (panel_textures.size() < panels.size()) {
@@ -969,7 +1078,8 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
     dd->dt.ResetCommandBuffer(cmd, 0);
     dd->dt.BeginCommandBuffer(cmd, &cbbi);
 
-    /* Transition overlay textures to SHADER_READ_ONLY_OPTIMAL */
+    /* Keep host-written linear textures in GENERAL after the first upload.
+     * Subsequent mapped writes are only defined in GENERAL/PREINITIALIZED. */
     {
         std::vector<VkImageMemoryBarrier> ov_barriers;
         ov_barriers.reserve(panels.size() + 10);
@@ -980,13 +1090,13 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
                 b.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
                 b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
                 b.oldLayout = t->current_layout;
-                b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
                 b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 b.image = t->image;
                 b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
                 ov_barriers.push_back(b);
-                t->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                t->current_layout = VK_IMAGE_LAYOUT_GENERAL;
                 t->needs_transition = 0;
             }
         };
@@ -1030,7 +1140,7 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
         if (!p->visible || i >= panel_textures.size() || !panel_textures[i].valid) continue;
         if (any_drawn)
             emit_draw_barrier(dd, cmd);
-        draw_overlay(dd, cmd, sc_view, &panel_textures[i], p->x, p->y, p->w, p->h, 0, 0);
+        draw_overlay(dd, dr, cmd, sc_view, &panel_textures[i], p->x, p->y, p->w, p->h, 0, 0);
         any_drawn = 1;
     }
 
@@ -1038,7 +1148,7 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
     if (rw.visible && rw_texture.valid) {
         if (any_drawn)
             emit_draw_barrier(dd, cmd);
-        draw_overlay(dd, cmd, sc_view, &rw_texture,
+        draw_overlay(dd, dr, cmd, sc_view, &rw_texture,
                      rw.offset_x, rw.offset_y, rw.total_w, RW_TOTAL_H, 0, 0);
         any_drawn = 1;
         if (rw_cursor_over && rw_cursor_tex.valid) {
@@ -1046,7 +1156,7 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
             const int hw = sdr_hw_ok(dd);
             if (hw)
                 dd->dt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dd->blend_pipeline_hw);
-            draw_overlay(dd, cmd, sc_view, &rw_cursor_tex,
+            draw_overlay(dd, dr, cmd, sc_view, &rw_cursor_tex,
                          rw.offset_x + rw_cursor_lx,
                          rw.offset_y + rw_cursor_ly,
                          rw_cursor_tex.width, rw_cursor_tex.height, hw ? 4 : 0, 0);
@@ -1065,7 +1175,7 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
         if (hw)
             dd->dt.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dd->blend_pipeline_hw);
 
-        draw_overlay(dd, cmd, sc_view, &snapit_tint_tex,
+        draw_overlay(dd, dr, cmd, sc_view, &snapit_tint_tex,
                      0, 0, static_cast<int>(dd->sc.width), static_cast<int>(dd->sc.height), pass, 0);
 
         /* Selection rectangle: fill + marching ants border */
@@ -1079,20 +1189,20 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
             if (sw > 1 && sh > 1) {
                 if (!hw)
                     emit_draw_barrier(dd, cmd);
-                draw_overlay(dd, cmd, sc_view, &snapit_sel_tex, sx, sy, sw, sh, pass, 0);
+                draw_overlay(dd, dr, cmd, sc_view, &snapit_sel_tex, sx, sy, sw, sh, pass, 0);
                 int doff = static_cast<int>(snapit.dash_offset);
                 if (!hw)
                     emit_draw_barrier(dd, cmd);
                 if (snapit_hdash_tex.valid) {
-                    draw_overlay(dd, cmd, sc_view, &snapit_hdash_tex,
+                    draw_overlay(dd, dr, cmd, sc_view, &snapit_hdash_tex,
                                  sx, sy, sw, BORDER_W, pass | 1, doff);
-                    draw_overlay(dd, cmd, sc_view, &snapit_hdash_tex,
+                    draw_overlay(dd, dr, cmd, sc_view, &snapit_hdash_tex,
                                  sx, sy + sh - BORDER_W, sw, BORDER_W, pass | 1, doff);
                 }
                 if (snapit_vdash_tex.valid) {
-                    draw_overlay(dd, cmd, sc_view, &snapit_vdash_tex,
+                    draw_overlay(dd, dr, cmd, sc_view, &snapit_vdash_tex,
                                  sx, sy, BORDER_W, sh, pass | 1, doff);
-                    draw_overlay(dd, cmd, sc_view, &snapit_vdash_tex,
+                    draw_overlay(dd, dr, cmd, sc_view, &snapit_vdash_tex,
                                  sx + sw - BORDER_W, sy, BORDER_W, sh, pass | 1, doff);
                 }
             }
@@ -1104,7 +1214,7 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
                 emit_draw_barrier(dd, cmd);
             int mx = static_cast<int>(snapit.cur_x) - snapit_cursor_tex.width / 2;
             int my = static_cast<int>(snapit.cur_y) - snapit_cursor_tex.height / 2;
-            draw_overlay(dd, cmd, sc_view, &snapit_cursor_tex,
+            draw_overlay(dd, dr, cmd, sc_view, &snapit_cursor_tex,
                          mx, my, snapit_cursor_tex.width, snapit_cursor_tex.height, pass, 0);
         }
 
@@ -1114,7 +1224,7 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
                 emit_draw_barrier(dd, cmd);
             int hx = (static_cast<int>(dd->sc.width) - snapit_texture.width) / 2;
             int hy = static_cast<int>(dd->sc.height) - snapit_texture.height - 10;
-            draw_overlay(dd, cmd, sc_view, &snapit_texture,
+            draw_overlay(dd, dr, cmd, sc_view, &snapit_texture,
                          hx, hy, snapit_texture.width, snapit_texture.height, pass, 0);
         }
 

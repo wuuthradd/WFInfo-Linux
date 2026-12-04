@@ -1,6 +1,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
+#include <climits>
+#include <cstdint>
+#include <cmath>
+#include "ipc-json.hpp"
 #include <pango/pangocairo.h>
 #include "overlay.hpp"
 #include "icon_data.hpp"
@@ -77,27 +82,21 @@ void load_icons(void)
 
 const char *json_find_key(const char *json, const char *key)
 {
-    char pattern[128];
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    const char *p = json;
-    while ((p = strstr(p, pattern)) != NULL) {
-        const char *after = p + strlen(pattern);
-        while (*after == ' ') after++;
-        if (*after == ':') {
-            after++;
-            while (*after == ' ') after++;
-            return after;
-        }
-        p = after;
-    }
-    return NULL;
+    return ipc_json_find(json, key);
 }
 
 int json_get_int(const char *json, const char *key, int def)
 {
     const char *v = json_find_key(json, key);
     if (!v) return def;
-    return atoi(v);
+    char *end;
+    errno = 0;
+    long value = strtol(v, &end, 10);
+    if (end == v || errno == ERANGE || value < INT_MIN || value > INT_MAX)
+        return INT_MIN;
+    end = const_cast<char *>(ipc_json_space(end));
+    if (*end != ',' && *end != '}') return INT_MIN;
+    return static_cast<int>(value);
 }
 
 int json_get_bool(const char *json, const char *key, int def)
@@ -139,7 +138,12 @@ double json_get_double(const char *json, const char *key, double def)
 {
     const char *v = json_find_key(json, key);
     if (!v) return def;
-    return atof(v);
+    char *end;
+    errno = 0;
+    double value = strtod(v, &end);
+    if (end == v || errno == ERANGE || !std::isfinite(value)) return def;
+    end = const_cast<char *>(ipc_json_space(end));
+    return (*end == ',' || *end == '}') ? value : def;
 }
 
 
@@ -736,7 +740,16 @@ static void show_panel(int id, int x, int y, int w, int h,
                        double min_eff, double max_eff,
                        int hide_delay, int hide_info, int high_contrast)
 {
-    if (id < 0) return;
+    /* App uses reward IDs 0-3 and 64 rotating SnapIt IDs 4-67. */
+    constexpr int max_panels = 68;
+    constexpr int max_dimension = 2048;
+    constexpr int max_pixels = 1024 * 1024;
+    constexpr int max_coordinate = 32768;
+    if (id < 0 || id >= max_panels || w <= 0 || h <= 0 ||
+        w > max_dimension || h > max_dimension || w * h > max_pixels ||
+        x < -max_coordinate || x > max_coordinate ||
+        y < -max_coordinate || y > max_coordinate || hide_delay == INT_MIN)
+        return;
     ensure_panel_capacity(id);
     Panel *p = &panels[id];
 
@@ -767,7 +780,7 @@ static void show_panel(int id, int x, int y, int w, int h,
     int delay_ms = p->hide_delay > 0
         ? p->hide_delay
         : (p->snapit ? HIDE_DEFAULT_SNAPIT_MS : HIDE_DEFAULT_REWARD_MS);
-    p->hide_at = time(NULL) + (delay_ms + 999) / 1000;
+    p->hide_at = time(NULL) + (static_cast<int64_t>(delay_ms) + 999) / 1000;
 }
 
 void hide_panel_by_id(int id)
@@ -895,15 +908,16 @@ void process_line(const char *line)
     } else if (strcmp(cmd, "hide_all") == 0) {
         hide_all();
     } else if (strcmp(cmd, "snapit") == 0) {
+        int w = json_get_int(line, "w", 1920);
+        int h = json_get_int(line, "h", 1080);
+        if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return;
         snapit.configured = 0;
         snapit.dragging = 0;
         snapit.dash_offset = 0;
         snapit.start_x = snapit.start_y = 0;
         snapit.cur_x = snapit.cur_y = 0;
         if (backend)
-            backend->start_snapit(
-                json_get_int(line, "w", 1920),
-                json_get_int(line, "h", 1080));
+            backend->start_snapit(w, h);
         snapit.active = 1;
     } else if (strcmp(cmd, "cancel_snapit") == 0) {
         if (snapit.active) {

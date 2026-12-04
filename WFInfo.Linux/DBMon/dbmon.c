@@ -17,7 +17,7 @@
  *   stdin:  "FOCUS\n"  -> stdout: "FOCUS 1\n" or "FOCUS 0\n" (is Warframe focused?)
  *
  * Cursor file (for native overlay to read directly):
- *   Writes to Z:\tmp\wfinfo_cursor (/tmp/wfinfo_cursor on Linux).
+ *   Writes to WFINFO_CURSOR_FILE (Windows path supplied by the parent).
  *   Format: "x y buttons seq\n"
  *     buttons: bitmask (1=LMB, 2=RMB, 4=MMB)
  *   Only writes on change, polls at ~120 Hz.
@@ -26,6 +26,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <tlhelp32.h>
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
 
 /* DBWIN_BUFFER layout: DWORD pid @ offset 0, char data[4092] @ offset 4 */
 #define BUFFER_SIZE 4096
@@ -36,12 +39,22 @@ static HANDLE hStdin;
 static HANDLE hStdout;
 static HANDLE hStderr;
 
+static int WriteAll(HANDLE h, const char *data, DWORD len)
+{
+    while (len != 0)
+    {
+        DWORD written = 0;
+        if (!WriteFile(h, data, len, &written, NULL) || written == 0)
+            return 0;
+        data += written;
+        len -= written;
+    }
+    return 1;
+}
+
 static void WriteStr(HANDLE h, const char *s)
 {
-    DWORD len = 0;
-    while (s[len]) len++;
-    DWORD written;
-    WriteFile(h, s, len, &written, NULL);
+    WriteAll(h, s, (DWORD)strlen(s));
 }
 
 static void Die(const char *msg)
@@ -49,34 +62,24 @@ static void Die(const char *msg)
     WriteStr(hStderr, "DBMON_ERROR: ");
     WriteStr(hStderr, msg);
     WriteStr(hStderr, "\n");
-    FlushFileBuffers(hStderr);
     ExitProcess(1);
 }
 
-/* Event signaled by stdin reader thread when a CURSOR or FOCUS query arrives */
-static HANDLE hCursorRequest;
-static HANDLE hFocusRequest;
+/* One request in flight, acknowledged by the single stdout writer. */
+static HANDLE hQueryReady;
+static HANDLE hQueryDone;
+static volatile LONG cursorStop;
+static enum { QUERY_CURSOR, QUERY_FOCUS } query;
 
-static void HandleFocusQuery(void)
+static int HandleFocusQuery(void)
 {
-    /* Find Warframe.x64.exe among running processes, compare its PID
-     * to the PID that owns the foreground window. */
     HWND fg = GetForegroundWindow();
     if (fg == NULL)
-    {
-        DWORD written;
-        WriteFile(hStdout, "FOCUS 1\n", 8, &written, NULL);
-        FlushFileBuffers(hStdout);
-        return;
-    }
+        return WriteAll(hStdout, "FOCUS 1\n", 8);
 
     DWORD fgPid = 0;
     GetWindowThreadProcessId(fg, &fgPid);
-
-    /* Walk all top-level windows to find Warframe's PID.
-     * We check if the foreground window's PID matches the PID of any
-     * window whose title contains "Warframe". */
-    DWORD wfPid = 0;
+    int focused = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap != INVALID_HANDLE_VALUE)
     {
@@ -86,96 +89,52 @@ static void HandleFocusQuery(void)
         {
             do
             {
-                /* Compare executable name case-insensitively */
-                const char *exe = pe.szExeFile;
-                if ((exe[0] == 'W' || exe[0] == 'w') &&
-                    (exe[1] == 'a' || exe[1] == 'A') &&
-                    (exe[2] == 'r' || exe[2] == 'R'))
+                if (pe.th32ProcessID == fgPid &&
+                    lstrcmpiA(pe.szExeFile, "Warframe.x64.exe") == 0)
                 {
-                    /* Check full name: Warframe.x64.exe */
-                    int match = 1;
-                    const char *expect = "Warframe.x64.exe";
-                    for (int i = 0; expect[i]; i++)
-                    {
-                        char c = exe[i];
-                        char e = expect[i];
-                        if (c >= 'A' && c <= 'Z') c += 32;
-                        if (e >= 'A' && e <= 'Z') e += 32;
-                        if (c != e) { match = 0; break; }
-                    }
-                    if (match)
-                    {
-                        wfPid = pe.th32ProcessID;
-                        break;
-                    }
+                    focused = 1;
+                    break;
                 }
             } while (Process32Next(snap, &pe));
         }
         CloseHandle(snap);
     }
-
-    int focused = (wfPid != 0 && fgPid == wfPid) ? 1 : 0;
-    char resp[16];
-    resp[0] = 'F'; resp[1] = 'O'; resp[2] = 'C';
-    resp[3] = 'U'; resp[4] = 'S'; resp[5] = ' ';
-    resp[6] = '0' + (char)focused;
-    resp[7] = '\n';
-    DWORD written;
-    WriteFile(hStdout, resp, 8, &written, NULL);
-    FlushFileBuffers(hStdout);
+    return WriteAll(hStdout, focused ? "FOCUS 1\n" : "FOCUS 0\n", 8);
 }
 
-static void HandleCursorQuery(void)
+static int HandleCursorQuery(void)
 {
     POINT p;
-    if (GetCursorPos(&p))
-    {
-        char resp[64];
-        int rlen = 0;
-        resp[rlen++] = 'C'; resp[rlen++] = 'U'; resp[rlen++] = 'R';
-        resp[rlen++] = 'S'; resp[rlen++] = 'O'; resp[rlen++] = 'R';
-        resp[rlen++] = ' ';
+    if (!GetCursorPos(&p))
+        return WriteAll(hStdout, "CURSOR ERROR\n", 13);
 
-        char tmp[16];
-        int ti;
-
-        LONG vx = p.x;
-        int neg = 0;
-        if (vx < 0) { neg = 1; vx = -vx; }
-        ti = 0;
-        do { tmp[ti++] = '0' + (char)(vx % 10); vx /= 10; } while (vx > 0);
-        if (neg) resp[rlen++] = '-';
-        while (ti > 0) resp[rlen++] = tmp[--ti];
-
-        resp[rlen++] = ' ';
-
-        LONG vy = p.y;
-        neg = 0;
-        if (vy < 0) { neg = 1; vy = -vy; }
-        ti = 0;
-        do { tmp[ti++] = '0' + (char)(vy % 10); vy /= 10; } while (vy > 0);
-        if (neg) resp[rlen++] = '-';
-        while (ti > 0) resp[rlen++] = tmp[--ti];
-
-        resp[rlen++] = '\n';
-
-        DWORD written;
-        WriteFile(hStdout, resp, rlen, &written, NULL);
-        FlushFileBuffers(hStdout);
-    }
+    char resp[64];
+    int len = snprintf(resp, sizeof(resp), "CURSOR %ld %ld\n",
+                       (long)p.x, (long)p.y);
+    return len > 0 && len < (int)sizeof(resp) &&
+           WriteAll(hStdout, resp, (DWORD)len);
 }
 
-/* Cursor file writer thread: continuously writes cursor pos + button state
- * to /tmp/wfinfo_cursor for the native overlay to read. */
+/* Write a complete record before publishing it via a same-directory rename. */
 static DWORD WINAPI CursorFileThread(LPVOID param)
 {
     (void)param;
-    const char *path = "Z:\\tmp\\wfinfo_cursor";
-    LONG prev_x = -99999, prev_y = -99999;
-    int prev_btn = -1;
-    unsigned int seq = 0;
+    WCHAR path[4096], temp[4096];
+    DWORD path_len = GetEnvironmentVariableW(L"WFINFO_CURSOR_FILE", path,
+                                             (DWORD)(sizeof(path) / sizeof(path[0])));
+    if (path_len == 0 || path_len >= sizeof(path) / sizeof(path[0]) - 32)
+        return 0;
+    int temp_len = swprintf(temp, sizeof(temp) / sizeof(temp[0]),
+                            L"%ls.%lu.%lu.tmp", path, (unsigned long)GetCurrentProcessId(),
+                            (unsigned long)GetTickCount());
+    if (temp_len < 0 || temp_len >= (int)(sizeof(temp) / sizeof(temp[0])))
+        return 0;
 
-    for (;;)
+    LONG prev_x = 0, prev_y = 0;
+    int prev_btn = -1;
+    unsigned int seq = (unsigned int)GetTickCount();
+
+    while (InterlockedCompareExchange(&cursorStop, 0, 0) == 0)
     {
         POINT p;
         if (GetCursorPos(&p))
@@ -187,85 +146,75 @@ static DWORD WINAPI CursorFileThread(LPVOID param)
 
             if (p.x != prev_x || p.y != prev_y || btn != prev_btn)
             {
-                HANDLE hFile = CreateFileA(path, GENERIC_WRITE, 0, NULL,
-                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                /* No shared temp filename across DBMON processes. */
+                HANDLE hFile = CreateFileW(temp, GENERIC_WRITE, 0, NULL,
+                    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
                 if (hFile != INVALID_HANDLE_VALUE)
                 {
                     char buf[64];
-                    int len = 0;
-                    /* Format: "x y btn seq\n" */
-                    char tmp[16];
-                    int ti;
-
-                    /* x */
-                    LONG v = p.x;
-                    int neg = 0;
-                    if (v < 0) { neg = 1; v = -v; }
-                    ti = 0;
-                    do { tmp[ti++] = '0' + (char)(v % 10); v /= 10; } while (v > 0);
-                    if (neg) buf[len++] = '-';
-                    while (ti > 0) buf[len++] = tmp[--ti];
-                    buf[len++] = ' ';
-
-                    /* y */
-                    v = p.y;
-                    neg = 0;
-                    if (v < 0) { neg = 1; v = -v; }
-                    ti = 0;
-                    do { tmp[ti++] = '0' + (char)(v % 10); v /= 10; } while (v > 0);
-                    if (neg) buf[len++] = '-';
-                    while (ti > 0) buf[len++] = tmp[--ti];
-                    buf[len++] = ' ';
-
-                    /* btn */
-                    buf[len++] = '0' + (char)btn;
-                    buf[len++] = ' ';
-
-                    /* seq */
-                    ++seq;
-                    unsigned int sv = seq;
-                    ti = 0;
-                    do { tmp[ti++] = '0' + (char)(sv % 10); sv /= 10; } while (sv > 0);
-                    while (ti > 0) buf[len++] = tmp[--ti];
-                    buf[len++] = '\n';
-
-                    DWORD written;
-                    WriteFile(hFile, buf, len, &written, NULL);
-                    CloseHandle(hFile);
+                    int len = snprintf(buf, sizeof(buf), "%ld %ld %d %u\n",
+                                       (long)p.x, (long)p.y, btn, seq + 1u);
+                    int ok = len > 0 && len < (int)sizeof(buf) &&
+                             WriteAll(hFile, buf, (DWORD)len);
+                    if (!CloseHandle(hFile)) ok = 0;
+                    if (ok && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING))
+                    {
+                        ++seq;
+                        prev_x = p.x;
+                        prev_y = p.y;
+                        prev_btn = btn;
+                    }
+                    else
+                        DeleteFileW(temp);
                 }
-                prev_x = p.x;
-                prev_y = p.y;
-                prev_btn = btn;
             }
         }
         Sleep(8);  /* ~120 Hz */
     }
+    DeleteFileW(temp);
     return 0;
 }
 
-/* Stdin reader thread: blocking ReadFile, signals event on CURSOR command */
+/* Byte stream framing: accept complete CURSOR/FOCUS lines only. */
 static DWORD WINAPI StdinReaderThread(LPVOID param)
 {
     (void)param;
-    char buf[64];
+    char buf[64], line[16];
+    size_t used = 0;
+    int discard = 0;
     DWORD nRead;
 
-    while (ReadFile(hStdin, buf, sizeof(buf) - 1, &nRead, NULL) && nRead > 0)
+    while (ReadFile(hStdin, buf, sizeof(buf), &nRead, NULL) && nRead > 0)
     {
-        buf[nRead] = '\0';
-        /* Strip trailing whitespace */
-        while (nRead > 0 && (buf[nRead - 1] == '\n' || buf[nRead - 1] == '\r'))
-            buf[--nRead] = '\0';
-
-        if (nRead >= 6 && buf[0] == 'C' && buf[1] == 'U' && buf[2] == 'R'
-            && buf[3] == 'S' && buf[4] == 'O' && buf[5] == 'R')
+        for (DWORD i = 0; i < nRead; ++i)
         {
-            SetEvent(hCursorRequest);
-        }
-        else if (nRead >= 5 && buf[0] == 'F' && buf[1] == 'O' && buf[2] == 'C'
-            && buf[3] == 'U' && buf[4] == 'S')
-        {
-            SetEvent(hFocusRequest);
+            char c = buf[i];
+            if (c == '\n')
+            {
+                if (!discard)
+                {
+                    if (used && line[used - 1] == '\r') --used;
+                    if (used == 6 && memcmp(line, "CURSOR", 6) == 0)
+                        query = QUERY_CURSOR;
+                    else if (used == 5 && memcmp(line, "FOCUS", 5) == 0)
+                        query = QUERY_FOCUS;
+                    else
+                    {
+                        used = 0;
+                        continue;
+                    }
+                    if (!SetEvent(hQueryReady) ||
+                        WaitForSingleObject(hQueryDone, INFINITE) != WAIT_OBJECT_0)
+                        return 1;
+                }
+                used = 0;
+                discard = 0;
+            }
+            else if (!discard)
+            {
+                if (used < sizeof(line)) line[used++] = c;
+                else discard = 1;
+            }
         }
     }
     return 0;
@@ -276,6 +225,10 @@ int main(void)
     hStdin  = GetStdHandle(STD_INPUT_HANDLE);
     hStdout = GetStdHandle(STD_OUTPUT_HANDLE);
     hStderr = GetStdHandle(STD_ERROR_HANDLE);
+
+    if (!hStdin || hStdin == INVALID_HANDLE_VALUE ||
+        !hStdout || hStdout == INVALID_HANDLE_VALUE)
+        Die("Invalid standard handles");
 
     /* INVALID_HANDLE_VALUE = backed by system page file, not a disk file */
     HANDLE hMapping = CreateFileMappingA(
@@ -296,26 +249,40 @@ int main(void)
     if (!hDataReady)
         Die("CreateEvent DBWIN_DATA_READY failed");
 
-    /* Stdin reader thread for cursor and focus queries */
-    hCursorRequest = CreateEventA(NULL, FALSE, FALSE, NULL);
-    hFocusRequest = CreateEventA(NULL, FALSE, FALSE, NULL);
-    CreateThread(NULL, 0, StdinReaderThread, NULL, 0, NULL);
+    hQueryReady = CreateEventA(NULL, FALSE, FALSE, NULL);
+    hQueryDone = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!hQueryReady || !hQueryDone)
+        Die("CreateEvent query failed");
 
-    /* Cursor file writer thread for native overlay */
-    CreateThread(NULL, 0, CursorFileThread, NULL, 0, NULL);
+    HANDLE hReader = CreateThread(NULL, 0, StdinReaderThread, NULL, 0, NULL);
+    if (!hReader)
+        Die("CreateThread stdin failed");
 
-    WriteStr(hStderr, "DBMON_READY\n");
-    FlushFileBuffers(hStderr);
+    HANDLE hWriter = CreateThread(NULL, 0, CursorFileThread, NULL, 0, NULL);
+    if (!hWriter)
+        Die("CreateThread cursor failed");
 
-    SetEvent(hBufferReady);
+    if (!SetEvent(hBufferReady))
+        Die("SetEvent DBWIN_BUFFER_READY failed");
+    if (!WriteAll(hStderr, "DBMON_READY\n", 12))
+        ExitProcess(1);
 
-    HANDLE waitHandles[3] = { hDataReady, hCursorRequest, hFocusRequest };
+    /* Prioritize query and EOF over a continuous debug-message stream. */
+    HANDLE waitHandles[3] = { hReader, hQueryReady, hDataReady };
+    int result = 0;
 
     for (;;)
     {
-        DWORD wait = WaitForMultipleObjects(3, waitHandles, FALSE, 2000);
+        DWORD wait = WaitForMultipleObjects(3, waitHandles, FALSE, INFINITE);
 
         if (wait == WAIT_OBJECT_0)
+        {
+            DWORD code = 1;
+            if (GetExitCodeThread(hReader, &code)) result = code != 0;
+            else result = 1;
+            break; /* stdin EOF, parent is gone */
+        }
+        if (wait == WAIT_OBJECT_0 + 2)
         {
             const char *data = pBuffer + DATA_OFFSET;
 
@@ -332,30 +299,41 @@ int main(void)
                                    data[start] == '\r' || data[start] == '\n'))
                 start++;
 
-            if (len > start)
+            /* Copy before releasing the producer; stdout may block. */
+            char message[DATA_SIZE + 1];
+            int count = len - start;
+            if (count > 0)
             {
-                DWORD written;
-                if (!WriteFile(hStdout, data + start, len - start, &written, NULL))
-                    break; /* stdout closed, parent is gone */
-                WriteFile(hStdout, "\n", 1, &written, NULL);
-                FlushFileBuffers(hStdout);
+                memcpy(message, data + start, (size_t)count);
+                message[count++] = '\n';
             }
-
-            SetEvent(hBufferReady);
+            if (!SetEvent(hBufferReady))
+                Die("SetEvent DBWIN_BUFFER_READY failed");
+            if (count > 0 && !WriteAll(hStdout, message, (DWORD)count))
+                break;
         }
         else if (wait == WAIT_OBJECT_0 + 1)
         {
-            HandleCursorQuery();
+            int ok = query == QUERY_CURSOR ? HandleCursorQuery() : HandleFocusQuery();
+            if (!ok) break;
+            if (!SetEvent(hQueryDone))
+                Die("SetEvent query failed");
         }
-        else if (wait == WAIT_OBJECT_0 + 2)
+        else
         {
-            HandleFocusQuery();
+            result = 1;
+            break;
         }
     }
 
+    InterlockedExchange(&cursorStop, 1);
+    WaitForSingleObject(hWriter, 500);
+    CloseHandle(hWriter);
+    /* ExitProcess releases any remaining thread handles. */
     UnmapViewOfFile(pBuffer);
     CloseHandle(hMapping);
     CloseHandle(hBufferReady);
     CloseHandle(hDataReady);
-    return 0;
+    ExitProcess((UINT)result);
+    return result;
 }

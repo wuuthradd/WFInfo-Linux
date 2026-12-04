@@ -35,12 +35,15 @@
 #include <atomic>
 #include <unordered_map>
 #include <vector>
+#include <algorithm>
+#include <chrono>
 
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 
 #include "vklayer-composite.hpp"
 #include "overlay-plugin.hpp"
+#include "ipc-json.hpp"
 
 /* ---- diagnostics ---- */
 
@@ -150,6 +153,16 @@ static inline int is_10bit_format(VkFormat f)
            f == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
 }
 
+/* The IPC pixel protocol currently supports only these 4-byte formats. */
+static bool capture_format_supported(VkFormat format)
+{
+    return format == VK_FORMAT_B8G8R8A8_UNORM ||
+           format == VK_FORMAT_B8G8R8A8_SRGB ||
+           format == VK_FORMAT_R8G8B8A8_UNORM ||
+           format == VK_FORMAT_R8G8B8A8_SRGB ||
+           is_10bit_format(format);
+}
+
 /* ---- state maps and helpers ---- */
 
 std::mutex g_lock;
@@ -171,6 +184,13 @@ static PFN_vkDestroyInstance g_passthrough_destroy_instance = nullptr;
 static int sock_listen_fd = -1;
 static int sock_client_fd = -1;
 static std::mutex sock_mutex;
+/* Session IDs prevent a late capture from writing to a replacement client. */
+static uint64_t sock_session = 0;
+static bool sock_bulk_active = false;
+static char sock_deferred[8192];
+static size_t sock_deferred_size = 0;
+/* Receive framing and capture requests are owned by the present thread. */
+static uint64_t capture_request_session = 0;
 
 
 
@@ -320,12 +340,38 @@ static OverlayPlugin *load_overlay_plugin(void)
     return nullptr;
 }
 
+/* Call only after the old framebuffers, descriptor pools and GPU work
+ * using the pipeline have been retired. Keep cached overlay textures. */
+static void destroy_blend_pipeline(DeviceData *dd)
+{
+    if (dd->blend_pipeline) dd->dt.DestroyPipeline(dd->device, dd->blend_pipeline, nullptr);
+    if (dd->blend_pipeline_hw) dd->dt.DestroyPipeline(dd->device, dd->blend_pipeline_hw, nullptr);
+    if (dd->blend_sampler) dd->dt.DestroySampler(dd->device, dd->blend_sampler, nullptr);
+    if (dd->blend_layout) dd->dt.DestroyPipelineLayout(dd->device, dd->blend_layout, nullptr);
+    if (dd->blend_ds_layout) dd->dt.DestroyDescriptorSetLayout(dd->device, dd->blend_ds_layout, nullptr);
+    if (dd->render_pass) dd->dt.DestroyRenderPass(dd->device, dd->render_pass, nullptr);
+    dd->blend_pipeline = VK_NULL_HANDLE;
+    dd->blend_pipeline_hw = VK_NULL_HANDLE;
+    dd->blend_sampler = VK_NULL_HANDLE;
+    dd->blend_layout = VK_NULL_HANDLE;
+    dd->blend_ds_layout = VK_NULL_HANDLE;
+    dd->render_pass = VK_NULL_HANDLE;
+    dd->blend_format = VK_FORMAT_UNDEFINED;
+}
+
 static void ensure_overlay_ready(DeviceData *dd)
 {
-    if (!dd || !g_overlay || dd->sc.images.empty())
+    if (!dd || !g_overlay || dd->sc.no_overlay || dd->sc.images.empty())
         return;
-    if (!dd->blend_pipeline)
-        g_overlay->composite_init_pipeline(dd);
+    if (!dd->blend_pipeline) {
+        if (g_overlay->composite_init_pipeline(dd) != 0) {
+            destroy_blend_pipeline(dd);
+            dd->sc.no_overlay = true;
+            layer_log("overlay pipeline initialization failed, disabled for this swapchain");
+            return;
+        }
+        dd->blend_format = dd->sc.format;
+    }
     if (!dd->render_pass)
         return;
     if (dd->sc.framebuffers.size() != dd->sc.images.size())
@@ -341,7 +387,12 @@ static void ensure_overlay_ready(DeviceData *dd)
         fbci.width = dd->sc.width;
         fbci.height = dd->sc.height;
         fbci.layers = 1;
-        dd->dt.CreateFramebuffer(dd->device, &fbci, nullptr, &dd->sc.framebuffers[i]);
+        VkResult result = dd->dt.CreateFramebuffer(dd->device, &fbci, nullptr,
+                                                   &dd->sc.framebuffers[i]);
+        if (result != VK_SUCCESS) {
+            dd->sc.framebuffers[i] = VK_NULL_HANDLE;
+            layer_log("CreateFramebuffer failed for image %zu (%d)", i, result);
+        }
     }
 }
 
@@ -359,6 +410,20 @@ uint32_t find_memory_type(const VkPhysicalDeviceMemoryProperties *props,
 }
 
 /* ---- IPC socket ---- */
+
+/* All client descriptor operations are protected by sock_mutex. Never wait
+ * for socket readiness while holding it. */
+static void ipc_close_client_locked()
+{
+    if (sock_client_fd >= 0) {
+        shutdown(sock_client_fd, SHUT_RDWR);
+        close(sock_client_fd);
+        sock_client_fd = -1;
+    }
+    ++sock_session;
+    sock_bulk_active = false;
+    sock_deferred_size = 0;
+}
 
 static void ipc_init(void)
 {
@@ -396,37 +461,96 @@ static void ipc_init(void)
 
 static void ipc_cleanup(void)
 {
-    if (sock_client_fd >= 0) { close(sock_client_fd); sock_client_fd = -1; }
+    std::lock_guard<std::mutex> guard(sock_mutex);
+    ipc_close_client_locked();
     if (sock_listen_fd >= 0) { close(sock_listen_fd); sock_listen_fd = -1; }
     unlink(get_sock_path());
 }
 
-static void ipc_send(const void *data, size_t len)
+/* Small replies must not stall the present thread. A partial reply is fatal
+ * to framing, so close the stream rather than leaving it corrupted. */
+static bool ipc_send_small_locked(const void *data, size_t len)
+{
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(sock_client_fd, static_cast<const char *>(data) + sent,
+                         len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) { sent += static_cast<size_t>(n); continue; }
+        if (n < 0 && errno == EINTR) continue;
+        ipc_close_client_locked();
+        return false;
+    }
+    return true;
+}
+
+static void ipc_send(const void *data, size_t len, uint64_t session = 0)
 {
     std::lock_guard<std::mutex> guard(sock_mutex);
-    if (sock_client_fd < 0) return;
-    size_t sent = 0;
-    int retries = 0;
-    while (sent < len) {
-        ssize_t n = send(sock_client_fd, (const char *)data + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0 && errno == EAGAIN) {
-                if (++retries > 3) {
-                    fprintf(stderr, "wfinfo-vklayer: send buffer full, dropping client\n");
-                    close(sock_client_fd);
-                    sock_client_fd = -1;
-                    break;
-                }
-                continue;
-            }
-            fprintf(stderr, "wfinfo-vklayer: client disconnected\n");
-            close(sock_client_fd);
-            sock_client_fd = -1;
-            break;
+    if (sock_client_fd < 0 || (session && session != sock_session)) return;
+    if (sock_bulk_active) {
+        /* Events must not be inserted between a capture header and pixels. */
+        if (len > sizeof(sock_deferred) - sock_deferred_size) {
+            ipc_close_client_locked();
+            return;
         }
-        sent += (size_t)n;
+        memcpy(sock_deferred + sock_deferred_size, data, len);
+        sock_deferred_size += len;
+        return;
     }
+    ipc_send_small_locked(data, len);
+}
+
+/* Worker owns a duplicated descriptor for polling. shutdown() on the
+ * original cancels the duplicate as well; the generation check prevents
+ * accidentally closing a later connection. */
+static bool ipc_send_capture(uint64_t session, const char *header,
+                             const void *pixels, size_t size)
+{
+    int fd;
+    {
+        std::lock_guard<std::mutex> guard(sock_mutex);
+        if (sock_client_fd < 0 || session != sock_session) return false;
+        fd = fcntl(sock_client_fd, F_DUPFD_CLOEXEC, 0);
+        if (fd < 0) { ipc_close_client_locked(); return false; }
+        sock_bulk_active = true;
+    }
+    using Clock = std::chrono::steady_clock;
+    auto deadline = Clock::now() + std::chrono::seconds(3);
+    auto send_all = [&](const void *data, size_t len) {
+        size_t sent = 0;
+        while (sent < len) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - Clock::now()).count();
+            if (remaining <= 0) return false;
+            ssize_t n = send(fd, static_cast<const char *>(data) + sent,
+                             len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n > 0) { sent += static_cast<size_t>(n); continue; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd pfd{fd, POLLOUT, 0};
+                int ready = poll(&pfd, 1, static_cast<int>(remaining));
+                if (ready < 0 && errno == EINTR) continue;
+                if (ready > 0 && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+                    (pfd.revents & POLLOUT)) continue;
+            }
+            return false;
+        }
+        return true;
+    };
+    bool ok = send_all(header, strlen(header)) && send_all(pixels, size);
+    close(fd);
+    {
+        std::lock_guard<std::mutex> guard(sock_mutex);
+        if (session != sock_session || sock_client_fd < 0) return false;
+        sock_bulk_active = false;
+        if (!ok) {
+            ipc_close_client_locked();
+        } else if (sock_deferred_size) {
+            ok = ipc_send_small_locked(sock_deferred, sock_deferred_size);
+            sock_deferred_size = 0;
+        }
+    }
+    return ok;
 }
 
 static void ipc_send_str(const char *s)
@@ -439,13 +563,17 @@ void overlay_send_event(const char *json)
     ipc_send_str(json);
 }
 
-static void ipc_process_line(const char *line)
+static void ipc_process_line(const char *line, uint64_t session)
 {
-    if (strstr(line, "\"capture\"")) {
+    const char *cmd = ipc_json_find(line, "cmd");
+    if (!cmd) return;
+    if (ipc_json_command(cmd, "capture")) {
         layer_log("ipc_process_line: capture requested");
-        if (g_active_dd)
+        if (g_active_dd) {
+            capture_request_session = session;
             g_active_dd->capture_requested = 1;
-    } else if (strstr(line, "\"query_info\"")) {
+        }
+    } else if (ipc_json_command(cmd, "query_info")) {
         const char *build = g_build_id + sizeof("WFINFO_BUILD=") - 1;
         char info[512];
         uint32_t w = 0, h = 0;
@@ -456,13 +584,19 @@ static void ipc_process_line(const char *line)
         snprintf(info, sizeof(info),
             "{\"type\":\"info\",\"width\":%u,\"height\":%u,\"build\":\"%s\"}\n",
             w, h, build);
-        ipc_send_str(info);
-    } else if (strstr(line, "\"quit\"")) {
-        if (sock_client_fd >= 0) {
-            close(sock_client_fd);
-            sock_client_fd = -1;
-        }
+        ipc_send(info, strlen(info), session);
+    } else if (ipc_json_command(cmd, "quit")) {
+        std::lock_guard<std::mutex> guard(sock_mutex);
+        if (session == sock_session) ipc_close_client_locked();
     } else {
+        static constexpr const char *overlay_commands[] = {
+            "show", "hide", "hide_all", "highlight", "snapit", "cancel_snapit",
+            "rw_show", "rw_hide", "rw_highlight", "rw_done"
+        };
+        bool known = false;
+        for (const char *name : overlay_commands)
+            if (ipc_json_command(cmd, name)) { known = true; break; }
+        if (!known) return;
         if (!g_overlay) {
             OverlayPlugin *ov = load_overlay_plugin();
             if (ov && ov->on_warframe_instance)
@@ -480,52 +614,67 @@ static void ipc_process_line(const char *line)
     }
 }
 
+static bool ipc_session_current(uint64_t session)
+{
+    std::lock_guard<std::mutex> guard(sock_mutex);
+    return sock_client_fd >= 0 && sock_session == session;
+}
+
 static void ipc_poll(void)
 {
-    if (sock_client_fd < 0 && sock_listen_fd >= 0) {
-        int fd = accept4(sock_listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (fd >= 0) {
-            sock_client_fd = fd;
-            layer_log("client connected, fd=%d", fd);
-            fprintf(stderr, "wfinfo-vklayer: client connected\n");
-        }
-    }
-
-    if (sock_client_fd < 0) return;
-
     static char ipc_buf[8192];
-    static int ipc_pos = 0;
-
-    for (;;) {
-        ssize_t n = read(sock_client_fd, ipc_buf + ipc_pos,
-                         sizeof(ipc_buf) - (size_t)ipc_pos - 1);
-        if (n <= 0) {
-            if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                if (n == 0)
-                    fprintf(stderr, "wfinfo-vklayer: client disconnected\n");
-                close(sock_client_fd);
-                sock_client_fd = -1;
-                ipc_pos = 0;
+    static size_t ipc_pos = 0;
+    static uint64_t rx_session = 0;
+    /* Bound work per present, even if a client continuously writes. */
+    for (int reads = 0; reads < 4; ++reads) {
+        ssize_t n;
+        uint64_t session;
+        {
+            std::lock_guard<std::mutex> guard(sock_mutex);
+            if (sock_client_fd < 0 && sock_listen_fd >= 0) {
+                int fd = accept4(sock_listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (fd >= 0) {
+                    sock_client_fd = fd;
+                    ++sock_session;
+                    layer_log("client connected, fd=%d", fd);
+                }
             }
-            break;
+            session = sock_session;
+            if (rx_session != session) { rx_session = session; ipc_pos = 0; }
+            if (sock_client_fd < 0) break;
+            if (ipc_pos == sizeof(ipc_buf) - 1) {
+                ipc_close_client_locked();
+                break;
+            }
+            n = read(sock_client_fd, ipc_buf + ipc_pos, sizeof(ipc_buf) - ipc_pos - 1);
+            if (n <= 0) {
+                if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                    ipc_close_client_locked();
+                break;
+            }
+            if (memchr(ipc_buf + ipc_pos, '\0', static_cast<size_t>(n))) {
+                ipc_close_client_locked();
+                break;
+            }
         }
-        ipc_pos += (int)n;
+        ipc_pos += static_cast<size_t>(n);
         ipc_buf[ipc_pos] = '\0';
-
         char *start = ipc_buf;
         char *nl;
         while ((nl = strchr(start, '\n')) != nullptr) {
             *nl = '\0';
-            if (nl > start)
-                ipc_process_line(start);
+            if (!ipc_session_current(session)) { ipc_pos = 0; break; }
+            if (nl > start) ipc_process_line(start, session);
             start = nl + 1;
         }
-
-        int remain = ipc_pos - (int)(start - ipc_buf);
-        if (remain > 0 && start != ipc_buf)
-            memmove(ipc_buf, start, (size_t)remain);
+        if (!ipc_session_current(session)) { ipc_pos = 0; break; }
+        size_t remain = ipc_pos - static_cast<size_t>(start - ipc_buf);
+        if (remain && start != ipc_buf) memmove(ipc_buf, start, remain);
         ipc_pos = remain;
     }
+    if (g_active_dd && g_active_dd->capture_requested &&
+        !ipc_session_current(capture_request_session))
+        g_active_dd->capture_requested = 0;
 }
 
 /* ---- screenshot capture ---- */
@@ -583,22 +732,6 @@ static void ensure_staging_buffer(DeviceData *dd, VkDeviceSize needed)
         return;
     }
     dd->staging_size = needed;
-}
-
-static uint32_t find_queue_family(DeviceData *dd, VkQueue queue)
-{
-    if (queue == dd->gfx_queue)
-        return dd->gfx_queue_family;
-
-    for (uint32_t fam = 0; fam < 16; fam++) {
-        VkQueue q = VK_NULL_HANDLE;
-        dd->dt.GetDeviceQueue(dd->device, fam, 0, &q);
-        if (q == queue)
-            return fam;
-        if (q == VK_NULL_HANDLE)
-            continue;
-    }
-    return dd->gfx_queue_family;
 }
 
 /* ---- HDR GPU conversion pipeline (lazy init) ---- */
@@ -750,23 +883,36 @@ static void ensure_hdr_dst_buffer(DeviceData *dd, VkDeviceSize needed)
 /* Worker thread for capture completion: waits on fence, does CPU
  * conversion if needed, sends pixel data over IPC. Runs off the
  * present thread so QueuePresentKHR never blocks. */
-static void capture_worker(DeviceData *dd);
+static void capture_worker(DeviceData *dd, uint64_t session);
 
 /* Submit capture GPU work (non-blocking). Records copy + optional HDR
  * conversion, submits with semaphore chaining. Fence wait + IPC send
  * happen on a worker thread (capture_worker).
  * Returns 1 if submitted, 0 on failure. */
 static int do_capture(DeviceData *dd, VkQueue queue, VkImage sc_image,
+                      VkSemaphore &capture_sem,
                       const VkSemaphore *wait_sems, uint32_t wait_count)
 {
+    /* A cleared pending flag means the worker no longer uses capture resources. */
+    if (dd->capture_thread_valid) {
+        dd->capture_thread.join();
+        dd->capture_thread_valid = false;
+    }
+
     uint32_t w = dd->sc.width, h = dd->sc.height;
-    VkDeviceSize pixel_size = (VkDeviceSize)w * h * 4;
 
     if (!w || !h) {
         ipc_send_str("{\"error\":\"no swapchain\"}\n");
         return 0;
     }
 
+    /* Match the C# receiver's 256 MiB frame limit, without overflow. */
+    constexpr VkDeviceSize max_pixels = 256ull * 1024 * 1024 / 4;
+    if (static_cast<VkDeviceSize>(w) * h > max_pixels) {
+        ipc_send_str("{\"error\":\"capture exceeds frame size limit\"}\n");
+        return 0;
+    }
+    VkDeviceSize pixel_size = static_cast<VkDeviceSize>(w) * h * 4;
     ensure_staging_buffer(dd, pixel_size);
     if (!dd->staging_buf || !dd->staging_mapped) {
         ipc_send_str("{\"error\":\"staging buffer failed\"}\n");
@@ -775,7 +921,7 @@ static int do_capture(DeviceData *dd, VkQueue queue, VkImage sc_image,
 
     VkResult res;
 
-    uint32_t present_family = find_queue_family(dd, queue);
+    uint32_t present_family = dd->gfx_queue_family;
 
     if (!dd->capture_cmd_pool) {
         VkCommandPoolCreateInfo cpci{};
@@ -801,6 +947,14 @@ static int do_capture(DeviceData *dd, VkQueue queue, VkImage sc_image,
             dd->capture_cmd_buf = VK_NULL_HANDLE;
             return 0;
         }
+        res = dd->init_loader_data(dd->capture_cmd_buf);
+        if (res != VK_SUCCESS) {
+            layer_log("capture command buffer loader initialization failed: %d", res);
+            dd->dt.FreeCommandBuffers(dd->device, dd->capture_cmd_pool, 1, &dd->capture_cmd_buf);
+            dd->capture_cmd_buf = VK_NULL_HANDLE;
+            ipc_send_str("{\"error\":\"cmd buf loader initialization failed\"}\n");
+            return 0;
+        }
     }
     if (!dd->capture_fence) {
         VkFenceCreateInfo fci{};
@@ -811,12 +965,12 @@ static int do_capture(DeviceData *dd, VkQueue queue, VkImage sc_image,
             return 0;
         }
     }
-    if (!dd->capture_sem) {
+    if (!capture_sem) {
         VkSemaphoreCreateInfo sci{};
         sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        if (dd->dt.CreateSemaphore(dd->device, &sci, nullptr, &dd->capture_sem) != VK_SUCCESS) {
+        if (dd->dt.CreateSemaphore(dd->device, &sci, nullptr, &capture_sem) != VK_SUCCESS) {
             ipc_send_str("{\"error\":\"create semaphore failed\"}\n");
-            dd->capture_sem = VK_NULL_HANDLE;
+            capture_sem = VK_NULL_HANDLE;
             return 0;
         }
     }
@@ -961,7 +1115,7 @@ static int do_capture(DeviceData *dd, VkQueue queue, VkImage sc_image,
     si.commandBufferCount = 1;
     si.pCommandBuffers = &dd->capture_cmd_buf;
     si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &dd->capture_sem;
+    si.pSignalSemaphores = &capture_sem;
 
     dd->dt.ResetFences(dd->device, 1, &dd->capture_fence);
     res = dd->dt.QueueSubmit(queue, 1, &si, dd->capture_fence);
@@ -977,27 +1131,21 @@ static int do_capture(DeviceData *dd, VkQueue queue, VkImage sc_image,
         return 0;
     }
 
-    dd->capture_pending.store(1, std::memory_order_release);
     dd->capture_use_gpu_hdr = use_gpu_hdr;
     dd->capture_w = w;
     dd->capture_h = h;
-
-    if (dd->capture_thread_valid) {
-        dd->capture_thread.join();
-        dd->capture_thread_valid = false;
-    }
+    dd->capture_pending.store(1, std::memory_order_release);
 
     try {
-        dd->capture_thread = std::thread(capture_worker, dd);
+        dd->capture_thread = std::thread(capture_worker, dd, capture_request_session);
         dd->capture_thread_valid = true;
     } catch (...) {
-        dd->dt.WaitForFences(dd->device, 1, &dd->capture_fence, VK_TRUE, 5000000000ULL);
-        capture_worker(dd);
+        capture_worker(dd, capture_request_session);
     }
     return 1;
 }
 
-static void capture_worker(DeviceData *dd)
+static void capture_worker(DeviceData *dd, uint64_t session)
 {
     VkResult res = dd->dt.WaitForFences(dd->device, 1, &dd->capture_fence,
                                          VK_TRUE, 5000000000ULL);
@@ -1009,8 +1157,10 @@ static void capture_worker(DeviceData *dd)
     if (res != VK_SUCCESS) {
         fprintf(stderr, "wfinfo-vklayer: capture fence error: %d\n", res);
         layer_log("capture fence wait failed: %d, cmd buffer still in-flight", res);
-        dd->capture_broken = 1;
-        ipc_send_str("{\"error\":\"fence wait failed\"}\n");
+        /* Keep pending set: the GPU may still own the capture resources. */
+        dd->capture_broken.store(1, std::memory_order_release);
+        constexpr char error[] = "{\"error\":\"fence wait failed\"}\n";
+        ipc_send(error, sizeof(error) - 1, session);
         return;
     }
     dd->capture_completes.fetch_add(1, std::memory_order_release);
@@ -1058,44 +1208,12 @@ static void capture_worker(DeviceData *dd)
     layer_log("do_capture: sending header + %u bytes (gpu_hdr=%d)",
               (unsigned)pixel_size, dd->capture_use_gpu_hdr);
 
-    {
-        std::lock_guard<std::mutex> guard(sock_mutex);
-        if (sock_client_fd >= 0) {
-            size_t hlen = strlen(header);
-            size_t sent = 0;
-            while (sent < hlen) {
-                ssize_t n = send(sock_client_fd, header + sent, hlen - sent, MSG_NOSIGNAL);
-                if (n > 0) { sent += (size_t)n; continue; }
-                if (n < 0 && errno == EINTR) continue;
-                close(sock_client_fd); sock_client_fd = -1;
-                break;
-            }
-            if (sock_client_fd >= 0) {
-                sent = 0;
-                while (sent < (size_t)pixel_size) {
-                    ssize_t n = send(sock_client_fd, (const char *)send_buf + sent,
-                                     (size_t)pixel_size - sent, MSG_NOSIGNAL);
-                    if (n > 0) { sent += (size_t)n; continue; }
-                    if (n < 0 && errno == EINTR) continue;
-                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                        struct pollfd pfd{};
-                        pfd.fd = sock_client_fd;
-                        pfd.events = POLLOUT;
-                        if (poll(&pfd, 1, 3000) <= 0) {
-                            layer_log("capture bulk: poll timeout, sent %zu/%zu",
-                                      sent, (size_t)pixel_size);
-                            break;
-                        }
-                        continue;
-                    }
-                    close(sock_client_fd); sock_client_fd = -1;
-                    break;
-                }
-            }
-        }
+    if (ipc_send_capture(session, header, send_buf, static_cast<size_t>(pixel_size))) {
+        layer_log("do_capture: done");
+        fprintf(stderr, "wfinfo-vklayer: captured %ux%u\n", w, h);
+    } else {
+        layer_log("do_capture: client disconnected or transfer incomplete");
     }
-    layer_log("do_capture: done");
-    fprintf(stderr, "wfinfo-vklayer: captured %ux%u\n", w, h);
 
     dd->capture_pending.store(0, std::memory_order_release);
 }
@@ -1135,6 +1253,7 @@ layer_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto &inst = g_instance_map[key];
+        inst.instance = *pInstance;
         inst.dt.GetInstanceProcAddr = next_gipa;
         inst.dt.DestroyInstance =
             reinterpret_cast<PFN_vkDestroyInstance>(next_gipa(*pInstance, "vkDestroyInstance"));
@@ -1210,6 +1329,16 @@ layer_CreateDevice(VkPhysicalDevice physDev, const VkDeviceCreateInfo *pCreateIn
 
     if (!chain) return VK_ERROR_INITIALIZATION_FAILED;
 
+    PFN_vkSetDeviceLoaderData set_device_loader_data = nullptr;
+    for (auto *info = reinterpret_cast<const VkLayerDeviceCreateInfo *>(pCreateInfo->pNext);
+         info; info = reinterpret_cast<const VkLayerDeviceCreateInfo *>(info->pNext)) {
+        if (info->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO &&
+            info->function == VK_LOADER_DATA_CALLBACK) {
+            set_device_loader_data = info->u.pfnSetDeviceLoaderData;
+            break;
+        }
+    }
+
     PFN_vkGetInstanceProcAddr next_gipa = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     PFN_vkGetDeviceProcAddr next_gdpa = chain->u.pLayerInfo->pfnNextGetDeviceProcAddr;
     chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
@@ -1219,10 +1348,9 @@ layer_CreateDevice(VkPhysicalDevice physDev, const VkDeviceCreateInfo *pCreateIn
     VkInstance lookup_inst = VK_NULL_HANDLE;
     {
         std::lock_guard<std::mutex> ilk(g_lock);
-        for (auto &pair : g_instance_map) {
-            lookup_inst = reinterpret_cast<VkInstance>(pair.first);
-            break;
-        }
+        auto it = g_instance_map.find(dispatch_key(physDev));
+        if (it != g_instance_map.end())
+            lookup_inst = it->second.instance;
     }
     auto create_dev = reinterpret_cast<PFN_vkCreateDevice>(
         next_gipa(lookup_inst, "vkCreateDevice"));
@@ -1254,12 +1382,19 @@ layer_CreateDevice(VkPhysicalDevice physDev, const VkDeviceCreateInfo *pCreateIn
             next_gdpa(*pDevice, "vkDestroyDevice"));
         dd.dt.GetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
             next_gdpa(*pDevice, "vkGetDeviceProcAddr"));
+        dd.dt.CreateSwapchainKHR = reinterpret_cast<PFN_vkCreateSwapchainKHR>(
+            next_gdpa(*pDevice, "vkCreateSwapchainKHR"));
+        dd.dt.DestroySwapchainKHR = reinterpret_cast<PFN_vkDestroySwapchainKHR>(
+            next_gdpa(*pDevice, "vkDestroySwapchainKHR"));
+        dd.dt.QueuePresentKHR = reinterpret_cast<PFN_vkQueuePresentKHR>(
+            next_gdpa(*pDevice, "vkQueuePresentKHR"));
         return VK_SUCCESS;
     }
 
     auto &dd = g_device_map[key];
     dd.device = *pDevice;
     dd.phys_device = physDev;
+    dd.set_device_loader_data = set_device_loader_data;
 
     #define LOAD_DEV(name) dd.dt.name = reinterpret_cast<PFN_vk##name>( \
         next_gdpa(*pDevice, "vk" #name))
@@ -1335,36 +1470,36 @@ layer_CreateDevice(VkPhysicalDevice physDev, const VkDeviceCreateInfo *pCreateIn
     LOAD_DEV(DestroySemaphore);
     #undef LOAD_DEV
 
-    /* Look up instance data to query physical device properties */
-    InstanceData *inst = nullptr;
-    for (auto &pair : g_instance_map) {
-        inst = &pair.second;
-        break;
-    }
-
-    if (inst) {
-        inst->dt.GetPhysicalDeviceMemoryProperties(physDev, &dd.mem_props);
+    /* The physical device and its instance share an instance dispatch key. */
+    auto it = g_instance_map.find(dispatch_key(physDev));
+    if (it != g_instance_map.end()) {
+        auto &inst = it->second;
+        inst.dt.GetPhysicalDeviceMemoryProperties(physDev, &dd.mem_props);
 
         uint32_t qf_count = 0;
-        inst->dt.GetPhysicalDeviceQueueFamilyProperties(physDev, &qf_count, nullptr);
+        inst.dt.GetPhysicalDeviceQueueFamilyProperties(physDev, &qf_count, nullptr);
         std::vector<VkQueueFamilyProperties> qf_props(qf_count);
-        inst->dt.GetPhysicalDeviceQueueFamilyProperties(physDev, &qf_count, qf_props.data());
-        for (uint32_t i = 0; i < qf_count; i++) {
-            if (qf_props[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
-                dd.gfx_queue_family = i;
-                break;
+        inst.dt.GetPhysicalDeviceQueueFamilyProperties(physDev, &qf_count, qf_props.data());
+        /* Query only queues that the application actually created. Nonzero
+         * create flags require GetDeviceQueue2; don't inject work there. */
+        for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
+            const auto &qci = pCreateInfo->pQueueCreateInfos[i];
+            if (qci.flags || qci.queueFamilyIndex >= qf_count ||
+                !(qf_props[qci.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+                continue;
+            for (uint32_t j = 0; j < qci.queueCount; j++) {
+                VkQueue queue = VK_NULL_HANDLE;
+                dd.dt.GetDeviceQueue(dd.device, qci.queueFamilyIndex, j, &queue);
+                if (!queue || dd.init_loader_data(queue) != VK_SUCCESS)
+                    continue;
+                dd.created_queues.emplace(queue, DeviceData::QueueInfo{
+                    qci.queueFamilyIndex, qf_props[qci.queueFamilyIndex].queueFlags});
             }
         }
-        inst->phys_device = physDev;
     }
-
-    dd.dt.GetDeviceQueue(dd.device, dd.gfx_queue_family, 0, &dd.gfx_queue);
     g_active_dd = &dd;
-
-
-
-    fprintf(stderr, "wfinfo-vklayer: device created, queue family=%u\n",
-            dd.gfx_queue_family);
+    fprintf(stderr, "wfinfo-vklayer: device created, %zu known queues\n",
+            dd.created_queues.size());
     return VK_SUCCESS;
 }
 
@@ -1398,7 +1533,10 @@ layer_DestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator)
     if (dd.staging_buf) dd.dt.DestroyBuffer(dd.device, dd.staging_buf, nullptr);
     if (dd.staging_mem) dd.dt.FreeMemory(dd.device, dd.staging_mem, nullptr);
     if (dd.capture_fence) dd.dt.DestroyFence(dd.device, dd.capture_fence, nullptr);
-    if (dd.capture_sem) dd.dt.DestroySemaphore(dd.device, dd.capture_sem, nullptr);
+    for (auto &dr : dd.sc.draws) {
+        if (dr.capture_semaphore)
+            dd.dt.DestroySemaphore(dd.device, dr.capture_semaphore, nullptr);
+    }
     if (dd.capture_cmd_pool) dd.dt.DestroyCommandPool(dd.device, dd.capture_cmd_pool, nullptr);
 
     if (dd.hdr_dst_mapped) dd.dt.UnmapMemory(dd.device, dd.hdr_dst_mem);
@@ -1424,53 +1562,52 @@ layer_CreateSwapchainKHR(VkDevice device,
                           const VkAllocationCallbacks *pAllocator,
                           VkSwapchainKHR *pSwapchain)
 {
-    DeviceData *dd = g_active_dd;
-    if (!dd) {
-        auto *fdd = get_device_data(device);
-        if (fdd && fdd->dt.CreateSwapchainKHR)
-            return fdd->dt.CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+    DeviceData *dd = get_device_data(device);
+    if (!dd || !dd->dt.CreateSwapchainKHR)
         return VK_ERROR_DEVICE_LOST;
-    }
+    if (dd != g_active_dd)
+        return dd->dt.CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
 
     layer_log("layer_CreateSwapchainKHR called: device=%p format=%u usage=0x%x",
               (void*)device, pCreateInfo->imageFormat, pCreateInfo->imageUsage);
     VkSwapchainCreateInfoKHR modified = *pCreateInfo;
 
-    /* Query surface capabilities for supported usage flags */
-    VkImageUsageFlags supported_usage = 0xFFFFFFFF;
-    InstanceData *inst = nullptr;
+    /* On query failure, only trust usage already requested by the app. */
+    VkImageUsageFlags supported_usage = pCreateInfo->imageUsage;
     {
         std::lock_guard<std::mutex> ilk(g_lock);
-        for (auto &pair : g_instance_map) { inst = &pair.second; break; }
-    }
-    if (inst && inst->dt.GetPhysicalDeviceSurfaceCapabilitiesKHR &&
-        dd->phys_device && pCreateInfo->surface) {
-        VkSurfaceCapabilitiesKHR caps{};
-        VkResult cap_res = inst->dt.GetPhysicalDeviceSurfaceCapabilitiesKHR(
-            dd->phys_device, pCreateInfo->surface, &caps);
-        if (cap_res == VK_SUCCESS) {
-            supported_usage = caps.supportedUsageFlags;
-            layer_log("surface supported usage: 0x%x", supported_usage);
+        auto it = g_instance_map.find(dispatch_key(dd->phys_device));
+        if (it != g_instance_map.end() &&
+            it->second.dt.GetPhysicalDeviceSurfaceCapabilitiesKHR && pCreateInfo->surface) {
+            VkSurfaceCapabilitiesKHR caps{};
+            VkResult cap_res = it->second.dt.GetPhysicalDeviceSurfaceCapabilitiesKHR(
+                dd->phys_device, pCreateInfo->surface, &caps);
+            if (cap_res == VK_SUCCESS) {
+                supported_usage = caps.supportedUsageFlags;
+                layer_log("surface supported usage: 0x%x", supported_usage);
+            }
         }
     }
 
-    /* TRANSFER_SRC for screenshot capture */
-    int can_transfer_src = (supported_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
-    if (can_transfer_src)
+    /* Protected, layered and shared-present images need different handling. */
+    const bool ordinary_swapchain = pCreateInfo->imageArrayLayers == 1 &&
+        !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) &&
+        pCreateInfo->presentMode != VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR &&
+        pCreateInfo->presentMode != VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR;
+    const VkImageUsageFlags overlay_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    const bool can_capture = ordinary_swapchain && capture_format_supported(pCreateInfo->imageFormat) &&
+        (supported_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    const bool can_overlay = ordinary_swapchain &&
+        (supported_usage & overlay_usage) == overlay_usage;
+    if (can_capture)
         modified.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-
-    /* COLOR_ATTACHMENT + INPUT_ATTACHMENT for render pass overlay compositing (DCC safe) */
-    int can_color_attachment = (supported_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
-    if (can_color_attachment)
-        modified.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (supported_usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)
-        modified.imageUsage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-
-    dd->sc.no_capture = !can_transfer_src;
-    if (!can_transfer_src)
-        layer_log("TRANSFER_SRC not supported by surface, screenshot capture disabled");
-    if (!can_color_attachment)
-        layer_log("COLOR_ATTACHMENT not supported, overlay compositing disabled");
+    if (can_overlay)
+        modified.imageUsage |= overlay_usage;
+    if (!can_capture)
+        layer_log("capture disabled: unsupported swapchain usage, format or mode");
+    if (!can_overlay)
+        layer_log("overlay disabled: unsupported swapchain usage or mode");
 
     VkResult res = dd->dt.CreateSwapchainKHR(device, &modified, pAllocator, pSwapchain);
     if (res != VK_SUCCESS) return res;
@@ -1484,17 +1621,27 @@ layer_CreateSwapchainKHR(VkDevice device,
             dd->capture_thread.join();
             dd->capture_thread_valid = false;
         }
-        dd->dt.DeviceWaitIdle(dd->device);
-        dd->capture_pending.store(0, std::memory_order_release);
-        dd->capture_broken = 0;
+        VkResult idle_res = dd->dt.DeviceWaitIdle(dd->device);
+        /* Only allow the shared capture resources to be reused after idle. */
+        if (idle_res == VK_SUCCESS) {
+            dd->capture_broken.store(0, std::memory_order_release);
+            dd->capture_pending.store(0, std::memory_order_release);
+        } else {
+            dd->capture_broken.store(1, std::memory_order_release);
+            layer_log("capture disabled: DeviceWaitIdle failed (%d)", idle_res);
+        }
 
         for (auto &fb : dd->sc.framebuffers)
             if (fb) dd->dt.DestroyFramebuffer(device, fb, nullptr);
         for (auto &iv : dd->sc.image_views)
             if (iv) dd->dt.DestroyImageView(device, iv, nullptr);
         for (auto &dr : dd->sc.draws) {
+            if (dr.descriptor_pool)
+                dd->dt.DestroyDescriptorPool(dd->device, dr.descriptor_pool, nullptr);
             if (dr.fence) dd->dt.DestroyFence(dd->device, dr.fence, nullptr);
             if (dr.semaphore) dd->dt.DestroySemaphore(dd->device, dr.semaphore, nullptr);
+            if (dr.capture_semaphore)
+                dd->dt.DestroySemaphore(dd->device, dr.capture_semaphore, nullptr);
         }
         if (dd->composite_cmd_pool) {
             dd->dt.DestroyCommandPool(dd->device, dd->composite_cmd_pool, nullptr);
@@ -1503,7 +1650,17 @@ layer_CreateSwapchainKHR(VkDevice device,
         dd->sc = SwapchainData{};
     }
 
+    if (dd->blend_format != VK_FORMAT_UNDEFINED && dd->blend_format != pCreateInfo->imageFormat) {
+        layer_log("swapchain format changed: %u -> %u, rebuilding overlay pipeline",
+                  dd->blend_format, pCreateInfo->imageFormat);
+        destroy_blend_pipeline(dd);
+    }
     dd->sc.handle = *pSwapchain;
+    dd->sc.no_capture = !can_capture;
+    dd->sc.no_overlay = !can_overlay;
+    if (pCreateInfo->imageSharingMode == VK_SHARING_MODE_CONCURRENT)
+        dd->sc.concurrent_families.assign(pCreateInfo->pQueueFamilyIndices,
+            pCreateInfo->pQueueFamilyIndices + pCreateInfo->queueFamilyIndexCount);
     dd->sc.format = pCreateInfo->imageFormat;
     dd->sc.colorspace = pCreateInfo->imageColorSpace;
     dd->sc.width = pCreateInfo->imageExtent.width;
@@ -1514,22 +1671,25 @@ layer_CreateSwapchainKHR(VkDevice device,
     if (img_res != VK_SUCCESS || img_count == 0) {
         layer_log("GetSwapchainImagesKHR failed (%d), disabling capture and overlay", img_res);
         dd->sc.no_capture = true;
+        dd->sc.no_overlay = true;
         goto sc_done;
     }
     dd->sc.images.resize(img_count);
     img_res = dd->dt.GetSwapchainImagesKHR(device, *pSwapchain, &img_count, dd->sc.images.data());
-    if (img_res != VK_SUCCESS && img_res != VK_INCOMPLETE) {
+    if (img_res != VK_SUCCESS || img_count == 0) {
         layer_log("GetSwapchainImagesKHR (fetch) failed (%d)", img_res);
         dd->sc.images.clear();
         dd->sc.no_capture = true;
+        dd->sc.no_overlay = true;
         goto sc_done;
     }
 
+    dd->sc.images.resize(img_count);
     dd->sc.image_views.resize(img_count, VK_NULL_HANDLE);
     dd->sc.framebuffers.resize(img_count, VK_NULL_HANDLE);
     dd->sc.draws.resize(img_count);
 
-    for (uint32_t i = 0; i < img_count; i++) {
+    for (uint32_t i = 0; can_overlay && i < img_count; i++) {
         VkImageViewCreateInfo ivci{};
         ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         ivci.image = dd->sc.images[i];
@@ -1543,7 +1703,7 @@ layer_CreateSwapchainKHR(VkDevice device,
         }
     }
 
-    if (can_color_attachment)
+    if (can_overlay)
         ensure_overlay_ready(dd);
 
 sc_done:
@@ -1557,7 +1717,7 @@ sc_done:
               dd->sc.width, dd->sc.height, dd->sc.format,
               (unsigned)pCreateInfo->imageColorSpace, img_count,
               dd->sc.no_capture ? "off" : "on",
-              dd->blend_pipeline ? "on" : "off");
+              !dd->sc.no_overlay && dd->blend_pipeline ? "on" : "off");
     fprintf(stderr, "wfinfo-vklayer: swapchain %ux%u format=%u colorspace=%u images=%u\n",
             dd->sc.width, dd->sc.height, dd->sc.format,
             (unsigned)pCreateInfo->imageColorSpace, img_count);
@@ -1568,23 +1728,33 @@ static VKAPI_ATTR void VKAPI_CALL
 layer_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
                            const VkAllocationCallbacks *pAllocator)
 {
-    DeviceData *dd = g_active_dd;
-    if (dd && dd->sc.handle == swapchain) {
+    DeviceData *dd = get_device_data(device);
+    if (dd && dd == g_active_dd && dd->sc.handle == swapchain) {
         if (dd->capture_thread_valid) {
             dd->capture_thread.join();
             dd->capture_thread_valid = false;
         }
-        dd->dt.DeviceWaitIdle(dd->device);
-        dd->capture_pending.store(0, std::memory_order_release);
-        dd->capture_broken = 0;
+        VkResult idle_res = dd->dt.DeviceWaitIdle(dd->device);
+        /* Only allow the shared capture resources to be reused after idle. */
+        if (idle_res == VK_SUCCESS) {
+            dd->capture_broken.store(0, std::memory_order_release);
+            dd->capture_pending.store(0, std::memory_order_release);
+        } else {
+            dd->capture_broken.store(1, std::memory_order_release);
+            layer_log("capture disabled: DeviceWaitIdle failed (%d)", idle_res);
+        }
 
         for (auto &fb : dd->sc.framebuffers)
             if (fb) dd->dt.DestroyFramebuffer(device, fb, nullptr);
         for (auto &iv : dd->sc.image_views)
             if (iv) dd->dt.DestroyImageView(device, iv, nullptr);
         for (auto &dr : dd->sc.draws) {
+            if (dr.descriptor_pool)
+                dd->dt.DestroyDescriptorPool(dd->device, dr.descriptor_pool, nullptr);
             if (dr.fence) dd->dt.DestroyFence(dd->device, dr.fence, nullptr);
             if (dr.semaphore) dd->dt.DestroySemaphore(dd->device, dr.semaphore, nullptr);
+            if (dr.capture_semaphore)
+                dd->dt.DestroySemaphore(dd->device, dr.capture_semaphore, nullptr);
         }
         if (dd->composite_cmd_pool) {
             dd->dt.DestroyCommandPool(dd->device, dd->composite_cmd_pool, nullptr);
@@ -1600,31 +1770,83 @@ static VKAPI_ATTR VkResult VKAPI_CALL
 layer_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 {
     DeviceData *dd = g_active_dd;
+    /* Fast path for the selected present queue; other devices use their own dispatch. */
+    if (!dd || dd->present_queue.load(std::memory_order_acquire) != queue)
+        dd = get_device_data(reinterpret_cast<VkDevice>(queue));
     if (!dd || !dd->dt.QueuePresentKHR)
         return VK_ERROR_DEVICE_LOST;
+    if (dd != g_active_dd)
+        return dd->dt.QueuePresentKHR(queue, pPresentInfo);
+
+    bool tracked_swapchain = false;
+    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+        if (pPresentInfo->pSwapchains[i] == dd->sc.handle) {
+            tracked_swapchain = true;
+            break;
+        }
+    }
+    if (!tracked_swapchain)
+        return dd->dt.QueuePresentKHR(queue, pPresentInfo);
+
+    /* Keep capture/overlay command pools on one queue for the device lifetime.
+     * Submit on the queue the caller is already externally synchronizing. */
+    VkQueue expected = dd->present_queue.load(std::memory_order_acquire);
+    if (!expected && dd->present_queue.compare_exchange_strong(expected, queue, std::memory_order_acq_rel)) {
+        auto it = dd->created_queues.find(queue);
+        if (it != dd->created_queues.end()) {
+            dd->gfx_queue_family = it->second.family;
+            dd->present_queue_flags = it->second.flags;
+        }
+        layer_log("selected present queue: family=%u flags=0x%x",
+                  dd->gfx_queue_family, dd->present_queue_flags);
+    } else if (expected != queue) {
+        return dd->dt.QueuePresentKHR(queue, pPresentInfo);
+    }
 
     ipc_poll();
+
+    const bool graphics_queue = (dd->present_queue_flags & VK_QUEUE_GRAPHICS_BIT) &&
+        (dd->sc.concurrent_families.empty() ||
+         std::find(dd->sc.concurrent_families.begin(), dd->sc.concurrent_families.end(),
+                   dd->gfx_queue_family) != dd->sc.concurrent_families.end());
+    const bool hdr_compute_required = is_10bit_format(dd->sc.format) &&
+        dd->sc.colorspace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    if (dd->capture_requested && dd->capture_broken.load(std::memory_order_acquire)) {
+        dd->capture_requested = 0;
+        ipc_send_str("{\"error\":\"capture unavailable after fence failure\"}\n");
+    }
+    if (dd->capture_requested && (dd->sc.no_capture || !graphics_queue ||
+        (hdr_compute_required && !(dd->present_queue_flags & VK_QUEUE_COMPUTE_BIT)))) {
+        dd->capture_requested = 0;
+        ipc_send_str("{\"error\":\"unsupported swapchain or present queue\"}\n");
+    }
+    if (!graphics_queue)
+        return dd->dt.QueuePresentKHR(queue, pPresentInfo);
 
     const VkSemaphore *chain_sems = pPresentInfo->pWaitSemaphores;
     uint32_t chain_sem_count = pPresentInfo->waitSemaphoreCount;
 
     int capture_done = 0;
+    VkSemaphore capture_signal = VK_NULL_HANDLE;
     for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
         if (pPresentInfo->pSwapchains[i] != dd->sc.handle)
             continue;
         uint32_t img_idx = pPresentInfo->pImageIndices[i];
-        if (img_idx >= dd->sc.images.size())
+        if (img_idx >= dd->sc.images.size() || img_idx >= dd->sc.draws.size())
             continue;
         if (dd->capture_requested && !dd->sc.no_capture &&
-            !dd->capture_broken &&
-            !dd->capture_pending.load(std::memory_order_acquire)) {
+            !dd->capture_pending.load(std::memory_order_acquire) &&
+            !dd->capture_broken.load(std::memory_order_acquire)) {
+            auto &capture_sem = dd->sc.draws[img_idx].capture_semaphore;
             capture_done = do_capture(dd, queue,
-                dd->sc.images[img_idx],
+                dd->sc.images[img_idx], capture_sem,
                 chain_sems, chain_sem_count);
             dd->capture_requested = 0;
             if (capture_done) {
-                chain_sems = &dd->capture_sem;
+                capture_signal = capture_sem;
+                chain_sems = &capture_signal;
                 chain_sem_count = 1;
+                break;
             }
         }
     }
@@ -1637,7 +1859,7 @@ layer_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
         overlay_sc_idx = pPresentInfo->pImageIndices[i];
         if (overlay_sc_idx >= dd->sc.images.size())
             break;
-        if (g_overlay)
+        if (g_overlay && !dd->sc.no_overlay)
             overlay_cmd = g_overlay->composite_record_overlays(dd,
             dd->sc.images[overlay_sc_idx], overlay_sc_idx);
         break;
@@ -1660,7 +1882,7 @@ layer_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &dr.semaphore;
 
-        VkResult comp_res = dd->dt.QueueSubmit(dd->gfx_queue, 1, &si, dr.fence);
+        VkResult comp_res = dd->dt.QueueSubmit(queue, 1, &si, dr.fence);
         dd->composite_submits.fetch_add(1, std::memory_order_release);
         if (comp_res == VK_ERROR_DEVICE_LOST) {
             dd->device_lost.store(1, std::memory_order_release);
@@ -1695,7 +1917,7 @@ passthrough_present:
         if (capture_done) {
             VkPresentInfoKHR mod = *pPresentInfo;
             mod.waitSemaphoreCount = 1;
-            mod.pWaitSemaphores = &dd->capture_sem;
+            mod.pWaitSemaphores = &capture_signal;
             present_res = dd->dt.QueuePresentKHR(queue, &mod);
         } else {
             present_res = dd->dt.QueuePresentKHR(queue, pPresentInfo);

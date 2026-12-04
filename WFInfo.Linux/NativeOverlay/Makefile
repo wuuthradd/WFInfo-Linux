@@ -6,7 +6,7 @@ CXXFLAGS := -std=c++17 -fPIC -Wall -Wextra -O2 -DVK_NO_PROTOTYPES \
 STUBFLAGS := -std=c++17 -fPIC -Wall -Wextra -O2 -DVK_NO_PROTOTYPES
 LDFLAGS := -shared $(shell pkg-config --libs $(PKGS)) -lpthread -lm
 STUBLDFLAGS := -shared -lpthread -ldl
-HEADERS := overlay.hpp vklayer-composite.hpp overlay-plugin.hpp
+HEADERS := overlay.hpp vklayer-composite.hpp overlay-plugin.hpp ipc-json.hpp
 
 all: libwfinfo_vk.so libwfinfo_overlay.so
 
@@ -35,7 +35,7 @@ libwfinfo_overlay.so: overlay-plugin.cpp vklayer-composite.cpp overlay-render.cp
 	$(CXX) -o $@ overlay-plugin.cpp vklayer-composite.cpp overlay-render.cpp \
 		$(CXXFLAGS) $(LDFLAGS)
 
-libwfinfo_vk.so: wfinfo-vklayer.cpp vklayer-composite.hpp overlay-plugin.hpp $(SHADER_INCS)
+libwfinfo_vk.so: wfinfo-vklayer.cpp vklayer-composite.hpp overlay-plugin.hpp ipc-json.hpp $(SHADER_INCS)
 	$(CXX) -o $@ wfinfo-vklayer.cpp $(STUBFLAGS) $(STUBLDFLAGS)
 
 debug: CXXFLAGS := $(filter-out -O2,$(CXXFLAGS)) -g -O0 \

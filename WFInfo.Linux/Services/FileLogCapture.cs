@@ -179,6 +179,30 @@ namespace WFInfo.Linux.Services
                 psi.Environment["WINEPREFIX"] = prefix;
                 psi.Environment["WINEDEBUG"] = "-all";
 
+                // Use the same home-relative path as the Vulkan layer, not shared /tmp.
+                // Keep DBWIN capture available even if cursor file setup fails.
+                psi.Environment.Remove("WFINFO_CURSOR_FILE");
+                try
+                {
+                    string cursorDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                        ".local", "share", "WFInfo", "cursor");
+                    const UnixFileMode privateMode = UnixFileMode.UserRead |
+                        UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                    Directory.CreateDirectory(cursorDir, privateMode);
+                    if ((File.GetAttributes(cursorDir) & FileAttributes.ReparsePoint) != 0 ||
+                        File.GetUnixFileMode(cursorDir) != privateMode)
+                        throw new IOException("Cursor directory is not private (0700)");
+                    string cursorFile = Path.Combine(cursorDir, "state");
+                    File.Delete(cursorFile); // discard state from an earlier DBMON process
+                    psi.Environment["WFINFO_CURSOR_FILE"] = @"Z:" + cursorFile.Replace('/', '\\');
+                }
+                catch (Exception ex)
+                {
+                    _logger.AddLog($"FileLogCapture: Cursor file unavailable: {ex.Message}");
+                }
+
+
                 if (token.IsCancellationRequested) return DbMonResult.GameExited;
 
                 _dbmonProcess = Process.Start(psi);

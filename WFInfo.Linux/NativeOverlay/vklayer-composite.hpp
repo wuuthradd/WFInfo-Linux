@@ -2,6 +2,7 @@
 #define VKLAYER_COMPOSITE_HPP
 
 #include <vulkan/vulkan.h>
+#include <vulkan/vk_layer.h>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -100,7 +101,11 @@ struct DrawResources {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkSemaphore semaphore = VK_NULL_HANDLE;
-
+    /* Capture-to-present (or capture-to-overlay) semaphore for this image. */
+    VkSemaphore capture_semaphore = VK_NULL_HANDLE;
+    /* Descriptor bindings belong to this swapchain image. */
+    VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
+    std::unordered_map<VkImageView, VkDescriptorSet> overlay_descriptors;
 };
 
 /* ---- Per-swapchain state ---- */
@@ -114,7 +119,9 @@ struct SwapchainData {
     std::vector<VkImageView> image_views;
     std::vector<VkFramebuffer> framebuffers;
     std::vector<DrawResources> draws;
-    bool no_capture = false;
+    bool no_capture = true;
+    bool no_overlay = true;
+    std::vector<uint32_t> concurrent_families;
 };
 
 /* ---- Per-device state ---- */
@@ -123,8 +130,25 @@ struct DeviceData {
     VkDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice phys_device = VK_NULL_HANDLE;
     DeviceDispatch dt;
-    VkQueue gfx_queue = VK_NULL_HANDLE;
-    uint32_t gfx_queue_family = 0;
+    PFN_vkSetDeviceLoaderData set_device_loader_data = nullptr;
+
+    VkResult init_loader_data(void *object) const {
+        if (!object) return VK_ERROR_INITIALIZATION_FAILED;
+        if (set_device_loader_data)
+            return set_device_loader_data(device, object);
+        /* Older loaders: copy the parent device's dispatch pointer. */
+        *static_cast<void **>(object) = *reinterpret_cast<void **>(device);
+        return VK_SUCCESS;
+    }
+
+    struct QueueInfo {
+        uint32_t family;
+        VkQueueFlags flags;
+    };
+    std::unordered_map<VkQueue, QueueInfo> created_queues;
+    std::atomic<VkQueue> present_queue{VK_NULL_HANDLE};
+    uint32_t gfx_queue_family = UINT32_MAX;
+    VkQueueFlags present_queue_flags = 0;
 
     /* Screenshot capture */
     VkBuffer staging_buf = VK_NULL_HANDLE;
@@ -133,7 +157,7 @@ struct DeviceData {
     void *staging_mapped = nullptr;
     int capture_requested = 0;
     std::atomic<int> capture_pending{0};
-    int capture_broken = 0;
+    std::atomic<int> capture_broken{0};
     std::thread capture_thread;
     bool capture_thread_valid = false;
     int capture_use_gpu_hdr = 0;
@@ -141,17 +165,16 @@ struct DeviceData {
     VkCommandPool capture_cmd_pool = VK_NULL_HANDLE;
     VkCommandBuffer capture_cmd_buf = VK_NULL_HANDLE;
     VkFence capture_fence = VK_NULL_HANDLE;
-    VkSemaphore capture_sem = VK_NULL_HANDLE;
 
     /* Graphics pipeline for overlay composite */
     VkRenderPass render_pass = VK_NULL_HANDLE;
+    VkFormat blend_format = VK_FORMAT_UNDEFINED;
 
     VkPipelineLayout blend_layout = VK_NULL_HANDLE;
     VkPipeline blend_pipeline = VK_NULL_HANDLE;
     VkPipeline blend_pipeline_hw = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout blend_ds_layout = VK_NULL_HANDLE;
-    VkDescriptorPool blend_ds_pool = VK_NULL_HANDLE;
     VkSampler blend_sampler = VK_NULL_HANDLE;
     VkCommandPool composite_cmd_pool = VK_NULL_HANDLE;
 
@@ -181,7 +204,7 @@ struct DeviceData {
 
 struct InstanceData {
     InstanceDispatch dt;
-    VkPhysicalDevice phys_device = VK_NULL_HANDLE;
+    VkInstance instance = VK_NULL_HANDLE;
 };
 
 /* ---- Global state ---- */
