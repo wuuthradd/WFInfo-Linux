@@ -799,8 +799,10 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
         cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         cpci.queueFamilyIndex = dd->gfx_queue_family;
-        if (dd->dt.CreateCommandPool(dd->device, &cpci, nullptr, &dd->composite_cmd_pool) != VK_SUCCESS)
+        if (dd->dt.CreateCommandPool(dd->device, &cpci, nullptr, &dd->composite_cmd_pool) != VK_SUCCESS) {
+            dd->composite_cmd_pool = VK_NULL_HANDLE;
             return VK_NULL_HANDLE;
+        }
 
         uint32_t count = static_cast<uint32_t>(dd->sc.draws.size());
         std::vector<VkCommandBuffer> cmds(count, VK_NULL_HANDLE);
@@ -809,8 +811,11 @@ VkCommandBuffer composite_record_overlays(DeviceData *dd,
         cbai.commandPool = dd->composite_cmd_pool;
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cbai.commandBufferCount = count;
-        if (dd->dt.AllocateCommandBuffers(dd->device, &cbai, cmds.data()) != VK_SUCCESS)
+        if (dd->dt.AllocateCommandBuffers(dd->device, &cbai, cmds.data()) != VK_SUCCESS) {
+            dd->dt.DestroyCommandPool(dd->device, dd->composite_cmd_pool, nullptr);
+            dd->composite_cmd_pool = VK_NULL_HANDLE;
             return VK_NULL_HANDLE;
+        }
         for (VkCommandBuffer cmd : cmds) {
             VkResult res = dd->init_loader_data(cmd);
             if (res != VK_SUCCESS) {

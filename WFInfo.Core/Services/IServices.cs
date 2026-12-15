@@ -20,6 +20,8 @@ namespace WFInfo.Services
 
     public interface ITesseractService
     {
+        // Hold on the coordinating thread until all workers and native pages finish.
+        System.Threading.Lock.Scope AcquireEngines();
         TesseractEngine FirstEngine { get; }
         TesseractEngine[] Engines { get; }
         TesseractEngine NumbersOnlyEngine { get; }

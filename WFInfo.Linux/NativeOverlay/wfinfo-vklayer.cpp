@@ -44,6 +44,7 @@
 #include "vklayer-composite.hpp"
 #include "overlay-plugin.hpp"
 #include "ipc-json.hpp"
+#include "hdr-capture.hpp"
 
 /* ---- diagnostics ---- */
 
@@ -191,6 +192,7 @@ static char sock_deferred[8192];
 static size_t sock_deferred_size = 0;
 /* Receive framing and capture requests are owned by the present thread. */
 static uint64_t capture_request_session = 0;
+static uint64_t overlay_session = 0;
 
 
 
@@ -560,7 +562,18 @@ static void ipc_send_str(const char *s)
 
 void overlay_send_event(const char *json)
 {
-    ipc_send_str(json);
+    if (overlay_session)
+        ipc_send(json, strlen(json), overlay_session);
+}
+
+/* Present thread only: local teardown must not notify a replacement client. */
+static void ipc_update_overlay_session(uint64_t session)
+{
+    if (overlay_session == session)
+        return;
+    if (g_overlay)
+        g_overlay->process_line("{\"cmd\":\"reset_snapit\"}");
+    overlay_session = session;
 }
 
 static void ipc_process_line(const char *line, uint64_t session)
@@ -657,6 +670,7 @@ static void ipc_poll(void)
                 break;
             }
         }
+        ipc_update_overlay_session(session);
         ipc_pos += static_cast<size_t>(n);
         ipc_buf[ipc_pos] = '\0';
         char *start = ipc_buf;
@@ -672,6 +686,12 @@ static void ipc_poll(void)
         if (remain && start != ipc_buf) memmove(ipc_buf, start, remain);
         ipc_pos = remain;
     }
+    uint64_t current_session;
+    {
+        std::lock_guard<std::mutex> guard(sock_mutex);
+        current_session = sock_client_fd >= 0 ? sock_session : 0;
+    }
+    ipc_update_overlay_session(current_session);
     if (g_active_dd && g_active_dd->capture_requested &&
         !ipc_session_current(capture_request_session))
         g_active_dd->capture_requested = 0;
@@ -738,9 +758,29 @@ static void ensure_staging_buffer(DeviceData *dd, VkDeviceSize needed)
 
 #include "hdr-convert.comp.inc"
 
+static void hdr_convert_cleanup(DeviceData *dd)
+{
+    if (dd->hdr_ds_pool) dd->dt.DestroyDescriptorPool(dd->device, dd->hdr_ds_pool, nullptr);
+    if (dd->hdr_pipeline) dd->dt.DestroyPipeline(dd->device, dd->hdr_pipeline, nullptr);
+    if (dd->hdr_layout) dd->dt.DestroyPipelineLayout(dd->device, dd->hdr_layout, nullptr);
+    if (dd->hdr_ds_layout) dd->dt.DestroyDescriptorSetLayout(dd->device, dd->hdr_ds_layout, nullptr);
+    if (dd->hdr_shader) dd->dt.DestroyShaderModule(dd->device, dd->hdr_shader, nullptr);
+    dd->hdr_ds = VK_NULL_HANDLE;
+    dd->hdr_ds_pool = VK_NULL_HANDLE;
+    dd->hdr_pipeline = VK_NULL_HANDLE;
+    dd->hdr_layout = VK_NULL_HANDLE;
+    dd->hdr_ds_layout = VK_NULL_HANDLE;
+    dd->hdr_shader = VK_NULL_HANDLE;
+}
+
 static int hdr_convert_init(DeviceData *dd)
 {
     VkResult r;
+    const auto fail = [dd](VkResult error) {
+        layer_log("hdr_convert_init: failed (%d)", error);
+        hdr_convert_cleanup(dd);
+        return -1;
+    };
 
     VkShaderModuleCreateInfo smci{};
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -748,8 +788,8 @@ static int hdr_convert_init(DeviceData *dd)
     smci.pCode = (const uint32_t *)hdr_convert_comp_spv;
     r = dd->dt.CreateShaderModule(dd->device, &smci, nullptr, &dd->hdr_shader);
     if (r != VK_SUCCESS) {
-        layer_log("hdr_convert_init: shader module failed (%d)", r);
-        return -1;
+        dd->hdr_shader = VK_NULL_HANDLE;
+        return fail(r);
     }
 
     VkDescriptorSetLayoutBinding bindings[2]{};
@@ -767,7 +807,10 @@ static int hdr_convert_init(DeviceData *dd)
     dslci.bindingCount = 2;
     dslci.pBindings = bindings;
     r = dd->dt.CreateDescriptorSetLayout(dd->device, &dslci, nullptr, &dd->hdr_ds_layout);
-    if (r != VK_SUCCESS) return -1;
+    if (r != VK_SUCCESS) {
+        dd->hdr_ds_layout = VK_NULL_HANDLE;
+        return fail(r);
+    }
 
     VkPushConstantRange pcr{};
     pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -781,7 +824,10 @@ static int hdr_convert_init(DeviceData *dd)
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &pcr;
     r = dd->dt.CreatePipelineLayout(dd->device, &plci, nullptr, &dd->hdr_layout);
-    if (r != VK_SUCCESS) return -1;
+    if (r != VK_SUCCESS) {
+        dd->hdr_layout = VK_NULL_HANDLE;
+        return fail(r);
+    }
 
     VkPipelineShaderStageCreateInfo stage{};
     stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -795,10 +841,7 @@ static int hdr_convert_init(DeviceData *dd)
     cpci.layout = dd->hdr_layout;
     r = dd->dt.CreateComputePipelines(dd->device, VK_NULL_HANDLE, 1, &cpci, nullptr,
                                        &dd->hdr_pipeline);
-    if (r != VK_SUCCESS) {
-        layer_log("hdr_convert_init: pipeline failed (%d)", r);
-        return -1;
-    }
+    if (r != VK_SUCCESS) return fail(r);
 
     VkDescriptorPoolSize pool_sizes[1]{};
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -811,7 +854,10 @@ static int hdr_convert_init(DeviceData *dd)
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = pool_sizes;
     r = dd->dt.CreateDescriptorPool(dd->device, &dpci, nullptr, &dd->hdr_ds_pool);
-    if (r != VK_SUCCESS) return -1;
+    if (r != VK_SUCCESS) {
+        dd->hdr_ds_pool = VK_NULL_HANDLE;
+        return fail(r);
+    }
 
     VkDescriptorSetAllocateInfo dsai{};
     dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -819,7 +865,7 @@ static int hdr_convert_init(DeviceData *dd)
     dsai.descriptorSetCount = 1;
     dsai.pSetLayouts = &dd->hdr_ds_layout;
     r = dd->dt.AllocateDescriptorSets(dd->device, &dsai, &dd->hdr_ds);
-    if (r != VK_SUCCESS) return -1;
+    if (r != VK_SUCCESS) return fail(r);
 
     layer_log("hdr_convert_init: GPU PQ->sRGB pipeline ready");
     return 0;
@@ -997,7 +1043,7 @@ static int do_capture(DeviceData *dd, VkQueue queue, VkImage sc_image,
     barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 
     dd->dt.CmdPipelineBarrier(dd->capture_cmd_buf,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, nullptr, 0, nullptr, 1, &barrier);
 
     VkBufferImageCopy region{};
@@ -1019,7 +1065,8 @@ static int do_capture(DeviceData *dd, VkQueue queue, VkImage sc_image,
      * Converts A2B10G10R10 PQ pixels in staging_buf to B8G8R8A8 sRGB in hdr_dst_buf. */
     int use_gpu_hdr = 0;
     if (is_10bit_format(dd->sc.format) &&
-        dd->sc.colorspace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+        dd->sc.colorspace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
+        (dd->present_queue_flags & VK_QUEUE_COMPUTE_BIT)) {
 
         if (!dd->hdr_pipeline && hdr_convert_init(dd) != 0) {
             layer_log("do_capture: HDR pipeline init failed, falling back to CPU");
@@ -1100,12 +1147,25 @@ static int do_capture(DeviceData *dd, VkQueue queue, VkImage sc_image,
         }
     }
 
+    if (!use_gpu_hdr) {
+        VkBufferMemoryBarrier host_read{};
+        host_read.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        host_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host_read.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        host_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        host_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        host_read.buffer = dd->staging_buf;
+        host_read.size = pixel_size;
+        dd->dt.CmdPipelineBarrier(dd->capture_cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host_read, 0, nullptr);
+    }
     dd->dt.EndCommandBuffer(dd->capture_cmd_buf);
 
     auto *cap_wait_stages = static_cast<VkPipelineStageFlags *>(
         alloca(sizeof(VkPipelineStageFlags) * wait_count));
     for (uint32_t i = 0; i < wait_count; i++)
-        cap_wait_stages[i] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        // The present semaphore must also precede the first image layout transition.
+        cap_wait_stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1167,21 +1227,25 @@ static void capture_worker(DeviceData *dd, uint64_t session)
 
     uint32_t w = dd->capture_w, h = dd->capture_h;
 
-    /* CPU fallback for 10-bit non-PQ formats (simple truncation) */
+    /* Convert packed 10-bit pixels in place when no GPU conversion ran. */
     if (!dd->capture_use_gpu_hdr && is_10bit_format(dd->sc.format)) {
         auto *pixels = static_cast<uint32_t *>(dd->staging_mapped);
         uint32_t count = w * h;
         int is_abgr = (dd->sc.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
-        for (uint32_t i = 0; i < count; i++) {
-            uint32_t p = pixels[i];
-            uint32_t c0 = (p >>  0) & 0x3FF;
-            uint32_t c1 = (p >> 10) & 0x3FF;
-            uint32_t c2 = (p >> 20) & 0x3FF;
-            uint8_t r8 = (uint8_t)((is_abgr ? c0 : c2) >> 2);
-            uint8_t g8 = (uint8_t)(c1 >> 2);
-            uint8_t b8 = (uint8_t)((is_abgr ? c2 : c0) >> 2);
-            pixels[i] = (uint32_t)b8 | ((uint32_t)g8 << 8) |
-                        ((uint32_t)r8 << 16) | (0xFFu << 24);
+        if (dd->sc.colorspace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+            pq_to_bgra8888(pixels, count, is_abgr);
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t p = pixels[i];
+                uint32_t c0 = (p >>  0) & 0x3FF;
+                uint32_t c1 = (p >> 10) & 0x3FF;
+                uint32_t c2 = (p >> 20) & 0x3FF;
+                uint8_t r8 = (uint8_t)((is_abgr ? c0 : c2) >> 2);
+                uint8_t g8 = (uint8_t)(c1 >> 2);
+                uint8_t b8 = (uint8_t)((is_abgr ? c2 : c0) >> 2);
+                pixels[i] = (uint32_t)b8 | ((uint32_t)g8 << 8) |
+                            ((uint32_t)r8 << 16) | (0xFFu << 24);
+            }
         }
     }
 
@@ -1542,11 +1606,7 @@ layer_DestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator)
     if (dd.hdr_dst_mapped) dd.dt.UnmapMemory(dd.device, dd.hdr_dst_mem);
     if (dd.hdr_dst_buf) dd.dt.DestroyBuffer(dd.device, dd.hdr_dst_buf, nullptr);
     if (dd.hdr_dst_mem) dd.dt.FreeMemory(dd.device, dd.hdr_dst_mem, nullptr);
-    if (dd.hdr_ds_pool) dd.dt.DestroyDescriptorPool(dd.device, dd.hdr_ds_pool, nullptr);
-    if (dd.hdr_pipeline) dd.dt.DestroyPipeline(dd.device, dd.hdr_pipeline, nullptr);
-    if (dd.hdr_layout) dd.dt.DestroyPipelineLayout(dd.device, dd.hdr_layout, nullptr);
-    if (dd.hdr_ds_layout) dd.dt.DestroyDescriptorSetLayout(dd.device, dd.hdr_ds_layout, nullptr);
-    if (dd.hdr_shader) dd.dt.DestroyShaderModule(dd.device, dd.hdr_shader, nullptr);
+    hdr_convert_cleanup(&dd);
 
     ipc_cleanup();
 
@@ -1809,14 +1869,11 @@ layer_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
         (dd->sc.concurrent_families.empty() ||
          std::find(dd->sc.concurrent_families.begin(), dd->sc.concurrent_families.end(),
                    dd->gfx_queue_family) != dd->sc.concurrent_families.end());
-    const bool hdr_compute_required = is_10bit_format(dd->sc.format) &&
-        dd->sc.colorspace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
     if (dd->capture_requested && dd->capture_broken.load(std::memory_order_acquire)) {
         dd->capture_requested = 0;
         ipc_send_str("{\"error\":\"capture unavailable after fence failure\"}\n");
     }
-    if (dd->capture_requested && (dd->sc.no_capture || !graphics_queue ||
-        (hdr_compute_required && !(dd->present_queue_flags & VK_QUEUE_COMPUTE_BIT)))) {
+    if (dd->capture_requested && (dd->sc.no_capture || !graphics_queue)) {
         dd->capture_requested = 0;
         ipc_send_str("{\"error\":\"unsupported swapchain or present queue\"}\n");
     }

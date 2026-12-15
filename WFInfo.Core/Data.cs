@@ -13,6 +13,7 @@ using System.Net.Sockets;
 using System.Net.WebSockets;
 
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -45,11 +46,11 @@ namespace WFInfo
         private string filterAllETag;
         private string sheetJsonETag;
         public string JWT;
-        private ClientWebSocket marketSocket = new ClientWebSocket();
+        private volatile ClientWebSocket marketSocket = new ClientWebSocket();
         private CancellationTokenSource marketSocketCancellation = new CancellationTokenSource();
 
-        private TaskCompletionSource<bool> _authenticationCompletionSource;
-        private bool _isWebSocketAuthenticated = false;
+        private volatile TaskCompletionSource<bool> _authenticationCompletionSource;
+        private bool IsWebSocketAuthenticated => _authenticationCompletionSource?.Task is { IsCompletedSuccessfully: true, Result: true };
         private Task _webSocketListenerTask;
         private const string filterAllJSON = "https://api.warframestat.us/wfinfo/filtered_items";
         private const string sheetJsonUrl = "https://api.warframestat.us/wfinfo/prices";
@@ -64,8 +65,9 @@ namespace WFInfo
         private Task autoThread;
 
         // Reward tracking for AutoCSV/AutoCount/AutoList
-        public List<List<string>> PrimeRewards { get; } = new();
-        public short SelectedRewardIndex { get; set; } = 0;
+        private readonly List<List<string>> PrimeRewards = new();
+        private RewardSelection _rewardSelection;
+        private bool _sessionEndPending;
         private readonly object _rewardsLock = new object();
 
         private static readonly object marketItemsLock = new object();
@@ -187,18 +189,16 @@ namespace WFInfo
 
         private SemaphoreSlim _sendSemaphore = new SemaphoreSlim(1, 1);
 
-        private readonly object _statusUpdateLock = new object();
+        private readonly SemaphoreSlim _openGate = new(1, 1);
+        private readonly SemaphoreSlim _statusGate = new(1, 1);
+        private int _statusRevision;
         private DateTime _lastStatusUpdate = DateTime.MinValue;
         private string _lastStatusSent = "";
-        private volatile bool _statusUpdateInProgress = false;
+        private ClientWebSocket _lastStatusSocket;
 
         private volatile bool _intentionalDisconnect = false;
-        private volatile bool _reconnectionInProgress = false;
-        private int _reconnectionAttempts = 0;
         // Exponential backoff delays (ms) for WebSocket reconnection
         private readonly int[] _reconnectionDelays = { 1000, 2000, 4000, 8000, 15000, 30000 };
-
-        private readonly object _reconnectionLock = new object();
 
         private readonly IReadOnlyApplicationSettings _settings;
         private readonly IProcessFinder _process;
@@ -208,7 +208,7 @@ namespace WFInfo
         public event Action<string> OnDropDataUpdated;
         public event Action<bool> OnReloadEnabled;
         public void FireReloadEnabled(bool enabled) => OnReloadEnabled?.Invoke(enabled);
-        public event Action<List<List<string>>, short> OnSessionEnd;
+        public event Action<List<List<string>>, short, RewardSelection> OnSessionEnd;
         public event Action<string> OnWebSocketStatusChanged;
         public event Action OnJwtExpired;
         private int _jwtExpired;
@@ -282,17 +282,45 @@ namespace WFInfo
             }
         }
 
-        private void OnRewardsProcessed(List<string> rewards)
+        private void OnRewardsProcessed(List<string> rewards, RewardSelection selection)
         {
             if (rewards == null || rewards.Count == 0) return;
             lock (_rewardsLock)
             {
+                _rewardSelection?.CloseNow();
+                _rewardSelection = selection;
                 if (PrimeRewards.Count > 0)
                     PrimeRewards[PrimeRewards.Count - 1] = new List<string>(rewards);
                 else
                     PrimeRewards.Add(new List<string>(rewards));
                 AppMain.AddLog($"Rewards tracked: {string.Join(" | ", rewards)} (total screens: {PrimeRewards.Count})");
             }
+        }
+
+        public (List<List<string>> Rewards, short SelectedIndex) TakeRecordedRewards()
+        {
+            lock (_rewardsLock)
+            {
+                var (rewards, selection) = DetachRecordedRewards();
+                return (rewards, selection?.CloseNow() ?? 0);
+            }
+        }
+
+        // Called with _rewardsLock held. Detach before waiting so the next
+        // screen records and selects independently of the closing screen.
+        private (List<List<string>> Rewards, RewardSelection Selection) DetachRecordedRewards()
+        {
+            var rewards = new List<List<string>>(PrimeRewards);
+            var selection = _rewardSelection;
+            PrimeRewards.Clear();
+            _rewardSelection = null;
+            return (rewards, selection);
+        }
+
+        private (List<List<string>> Rewards, RewardSelection Selection, Task<short> ChosenIndex) CloseRecordedRewards()
+        {
+            var (rewards, selection) = DetachRecordedRewards();
+            return (rewards, selection, selection?.CloseAsync());
         }
 
         private static void SaveDatabase(string path, object db)
@@ -344,7 +372,7 @@ namespace WFInfo
         public bool IsJwtLoggedIn()
         {
             // WFM JWT tokens are >300 chars
-            return JWT != null && JWT.Length > 300;
+            return JWT is { Length: > 300 };
         }
 
         private void ExpireJwt()
@@ -354,7 +382,8 @@ namespace WFInfo
             AppMain.AddLog("warframe.market session expired");
             AppMain.StatusUpdate("warframe.market session expired, log in again", 1);
             _intentionalDisconnect = true;
-            _isWebSocketAuthenticated = false;
+            _authenticationCompletionSource?.TrySetResult(false);
+            _authenticationCompletionSource = null;
             JWT = null;
             rememberMe = false;
             inGameName = string.Empty;
@@ -953,9 +982,11 @@ namespace WFInfo
             AppMain.StatusUpdate("Data Update Complete", 0);
         }
 
+        public void SaveEquipmentData() => SaveDatabase(equipmentDataPath, equipmentData);
+
         public void SaveAllJSONs()
         {
-            SaveDatabase(equipmentDataPath, equipmentData);
+            SaveEquipmentData();
             SaveDatabase(relicDataPath, relicData);
             SaveDatabase(nameDataPath, nameData);
             SaveDatabase(marketItemsPath, marketItems);
@@ -1303,42 +1334,68 @@ namespace WFInfo
 
         private void LogChanged(object sender, string line)
         {
-            if (autoThread != null && !autoThread.IsCompleted) return;
-            autoThread?.Dispose();
-            autoThread = null;
-
-            if (line.Contains("Got rewards"))
+            (List<List<string>> Rewards, RewardSelection Selection, Task<short> ChosenIndex) completed = default;
+            lock (_rewardsLock)
             {
-                _autoE2eWatch.Restart();
-                AppMain.AddLog($"Auto: trigger detected, \"{(line.Length > 80 ? line.Substring(0, 80) + "..." : line)}\"");
-                autoThread = Task.Run(async () =>
+                if (line.Contains("Got rewards") && (autoThread == null || autoThread.IsCompleted))
                 {
-                    await AutoTriggered();
-                    AppMain.AddLog($"Auto: end-to-end from trigger detection: {_autoE2eWatch.ElapsedMilliseconds}ms");
-                });
-            }
-
-            // Session-end: trigger AutoCSV/AutoCount/AutoList
-            if ((line.Contains("MatchingService::EndSession") || line.Contains("Relic timer closed"))
-                && (_settings.AutoList || _settings.AutoCSV || _settings.AutoCount))
-            {
-                List<List<string>> rewards;
-                short selectedIdx;
-                lock (_rewardsLock)
-                {
-                    if (PrimeRewards.Count == 0) return;
-                    rewards = new List<List<string>>(PrimeRewards);
-                    selectedIdx = SelectedRewardIndex;
-                    PrimeRewards.Clear();
-                    SelectedRewardIndex = 0;
+                    _autoE2eWatch.Restart();
+                    AppMain.AddLog($"Auto: trigger detected, \"{(line.Length > 80 ? line.Substring(0, 80) + "..." : line)}\"");
+                    autoThread = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await AutoTriggered();
+                            AppMain.AddLog($"Auto: end-to-end from trigger detection: {_autoE2eWatch.ElapsedMilliseconds}ms");
+                        }
+                        finally { FinishAutomaticScan(); }
+                    });
                 }
-                AppMain.AddLog($"Session end detected, dispatching {rewards.Count} reward screen(s) to auto features");
-                OnSessionEnd?.Invoke(rewards, selectedIdx);
+
+                if ((line.Contains("MatchingService::EndSession") || line.Contains("Relic timer closed"))
+                    && (_settings.AutoList || _settings.AutoCSV || _settings.AutoCount))
+                {
+                    if (autoThread != null && !autoThread.IsCompleted)
+                        _sessionEndPending = true;
+                    else
+                        completed = CloseRecordedRewards();
+                }
+            }
+            _ = PublishSessionEnd(completed);
+        }
+
+        private void FinishAutomaticScan()
+        {
+            (List<List<string>> Rewards, RewardSelection Selection, Task<short> ChosenIndex) completed = default;
+            lock (_rewardsLock)
+            {
+                autoThread = null;
+                if (_sessionEndPending)
+                {
+                    _sessionEndPending = false;
+                    completed = CloseRecordedRewards();
+                }
+            }
+            _ = PublishSessionEnd(completed);
+        }
+
+        private async Task PublishSessionEnd((List<List<string>> Rewards, RewardSelection Selection, Task<short> ChosenIndex) completed)
+        {
+            if (completed.Rewards?.Count > 0)
+            {
+                AppMain.AddLog($"Session end detected, dispatching {completed.Rewards.Count} reward screen(s) to auto features");
+                try
+                {
+                    var index = completed.ChosenIndex == null ? (short)0 : await completed.ChosenIndex.ConfigureAwait(false);
+                    OnSessionEnd?.Invoke(completed.Rewards, index, completed.Selection);
+                }
+                catch (Exception ex) { AppMain.AddLog($"Unable to publish recorded rewards: {ex.Message}"); }
             }
         }
 
         public async Task AutoTriggered()
         {
+            SkiaSharp.SKBitmap pollShot = null;
             try
             {
                 var watch = Stopwatch.StartNew();
@@ -1362,10 +1419,10 @@ namespace WFInfo
                     await Task.Delay((int)initialRemaining).ConfigureAwait(false);
 
                 // Poll at AutoDelay intervals until theme detected or timeout
-                SkiaSharp.SKBitmap pollShot = null;
                 while (watch.ElapsedMilliseconds < maxWait)
                 {
                     pollShot?.Dispose();
+                    pollShot = null;
                     pollShot = OCR.CaptureScreenshot();
                     if (pollShot == null) break;
 
@@ -1377,7 +1434,6 @@ namespace WFInfo
                             await Task.Delay((int)remaining).ConfigureAwait(false);
                         AppMain.AddLog($"Auto: theme detected, {watch.ElapsedMilliseconds}ms, processing");
                         OCR.ProcessRewardScreen(pollShot);
-                        pollShot = null;
                         AppMain.AddLog($"Auto: total {watch.ElapsedMilliseconds}ms");
                         watch.Stop();
                         return;
@@ -1393,7 +1449,6 @@ namespace WFInfo
                 if (pollShot != null)
                 {
                     OCR.ProcessRewardScreen(pollShot);
-                    pollShot = null;
                 }
                 else
                 {
@@ -1407,6 +1462,7 @@ namespace WFInfo
                 AppMain.StatusUpdate("Auto Detection Failed", 0);
                 AppMain.SpawnErrorPopup(DateTime.UtcNow);
             }
+            finally { pollShot?.Dispose(); }
         }
 
         private static async ValueTask<Stream> ConnectPreferIpv4(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
@@ -1473,33 +1529,55 @@ namespace WFInfo
 
         public async Task<bool> OpenWebSocket()
         {
-            _intentionalDisconnect = false;
-            if (marketSocket?.State == WebSocketState.Open && _isWebSocketAuthenticated) return true;
-
-            if (marketSocket != null)
+            // A second caller must not replace the first caller's pending authentication.
+            var token = JWT;
+            await _openGate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                try { if (marketSocket.State == WebSocketState.Open || marketSocket.State == WebSocketState.Connecting) await marketSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None); }
+                if (string.IsNullOrEmpty(token) || token != JWT) return false;
+                return await OpenWebSocketCore().ConfigureAwait(false);
+            }
+            finally { _openGate.Release(); }
+        }
+
+        private async Task<bool> OpenWebSocketCore(bool reconnecting = false)
+        {
+            var cancellation = marketSocketCancellation.Token;
+            if (!reconnecting) _intentionalDisconnect = false;
+            var previous = marketSocket;
+            if (previous?.State == WebSocketState.Open && IsWebSocketAuthenticated) return true;
+
+            // Retire the old listener before the close handshake can wake it.
+            _authenticationCompletionSource = null;
+            if (previous != null)
+            {
+                try
+                {
+                    if (previous.State is WebSocketState.Open or WebSocketState.Connecting)
+                        await previous.CloseAsync(WebSocketCloseStatus.NormalClosure, "", cancellation).ConfigureAwait(false);
+                }
                 catch { }
-                try { marketSocket.Dispose(); } catch { }
+                previous.Dispose();
             }
 
-            marketSocket = new ClientWebSocket();
-            _isWebSocketAuthenticated = false;
-            _authenticationCompletionSource = new TaskCompletionSource<bool>();
+            if (cancellation.IsCancellationRequested || _intentionalDisconnect || string.IsNullOrEmpty(JWT)) return false;
+            var socket = marketSocket = new ClientWebSocket();
+            int initialRevision = Volatile.Read(ref _statusRevision);
+            var pending = _authenticationCompletionSource = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             try
             {
-                marketSocket.Options.AddSubProtocol("wfm");
-                marketSocket.Options.SetRequestHeader("Authorization", "Bearer " + JWT);
-                try { marketSocket.Options.SetRequestHeader("User-Agent", "WFInfo/" + AppMain.BuildVersion); } catch { }
+                socket.Options.AddSubProtocol("wfm");
+                socket.Options.SetRequestHeader("Authorization", "Bearer " + JWT);
+                try { socket.Options.SetRequestHeader("User-Agent", "WFInfo/" + AppMain.BuildVersion); } catch { }
 
                 using var connectCts = new CancellationTokenSource(30000);
-                await marketSocket.ConnectAsync(new Uri("wss://ws.warframe.market/socket"), _wsInvoker, connectCts.Token);
+                await socket.ConnectAsync(new Uri("wss://ws.warframe.market/socket"), _wsInvoker, connectCts.Token);
 
-                if (marketSocket.State == WebSocketState.Open)
+                if (socket == marketSocket && socket.State == WebSocketState.Open && !cancellation.IsCancellationRequested)
                 {
-                    _webSocketListenerTask = Task.Run(StartWebSocketListener);
-                    bool authSuccess = await AuthenticateWebSocket();
+                    _webSocketListenerTask = Task.Run(() => StartWebSocketListener(socket, pending, cancellation, reconnecting));
+                    bool authSuccess = await AuthenticateWebSocket(socket, pending);
                     if (authSuccess)
                     {
                         _ = Task.Delay(500).ContinueWith(async _ =>
@@ -1511,7 +1589,7 @@ namespace WFInfo
                                     status = _settings.MarketStatus ?? "ingame";
                                 else
                                     status = _process.IsRunning ? "ingame" : "online";
-                                await SetWebsocketStatus(status);
+                                await SendStatus(socket, status, initialRevision, initial: true);
                             }
                             catch (Exception ex)
                             {
@@ -1526,45 +1604,43 @@ namespace WFInfo
             return false;
         }
 
-        private async Task<bool> AuthenticateWebSocket()
+        private async Task<bool> AuthenticateWebSocket(ClientWebSocket socket, TaskCompletionSource<bool> pending)
         {
             try
             {
-                await SendMessage(JsonConvert.SerializeObject(new
+                if (!await SendMessage(JsonConvert.SerializeObject(new
                 {
                     route = "@wfm|cmd/auth/signIn",
                     payload = new { token = JWT, deviceId = "wfinfo" }
-                }));
-
-                using var cts = new CancellationTokenSource(10000);
-                cts.Token.Register(() => _authenticationCompletionSource?.TrySetResult(false));
-                return await _authenticationCompletionSource.Task;
+                }), socket)) return false;
+                return await pending.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             }
             catch { return false; }
         }
 
-        private async Task<bool> SendMessage(string msg)
+        private async Task<bool> SendMessage(string msg, ClientWebSocket socket = null)
         {
-            if (marketSocket == null || marketSocket.State != WebSocketState.Open)
+            socket ??= marketSocket;
+            if (socket == null || socket.State != WebSocketState.Open)
                 return false;
 
             bool acquired = false;
             try
             {
-                acquired = await _sendSemaphore.WaitAsync(TimeSpan.FromSeconds(10));
+                acquired = await _sendSemaphore.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
                 if (!acquired)
                 {
                     AppMain.AddLog("Failed to acquire send semaphore within timeout");
                     return false;
                 }
 
-                if (marketSocket == null || marketSocket.State != WebSocketState.Open)
+                if (socket != marketSocket || socket.State != WebSocketState.Open)
                     return false;
 
                 var bytes = Encoding.UTF8.GetBytes(msg);
                 using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
                 {
-                    await marketSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, cts.Token);
+                    await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, cts.Token).ConfigureAwait(false);
                 }
                 return true;
             }
@@ -1585,14 +1661,15 @@ namespace WFInfo
             }
         }
 
-        private async Task StartWebSocketListener()
+        private async Task StartWebSocketListener(ClientWebSocket socket, TaskCompletionSource<bool> pending,
+            CancellationToken cancellation, bool reconnecting)
         {
             var buffer = new byte[8192];
             try
             {
-                while (marketSocket.State == WebSocketState.Open && !marketSocketCancellation.Token.IsCancellationRequested)
+                while (socket == marketSocket && socket.State == WebSocketState.Open && !cancellation.IsCancellationRequested)
                 {
-                    var result = await marketSocket.ReceiveAsync(new ArraySegment<byte>(buffer), marketSocketCancellation.Token).ConfigureAwait(false);
+                    var result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), cancellation).ConfigureAwait(false);
                     if (result.MessageType == WebSocketMessageType.Text)
                     {
                         string message;
@@ -1607,13 +1684,14 @@ namespace WFInfo
                                 ms.Write(buffer, 0, result.Count);
                                 while (!result.EndOfMessage)
                                 {
-                                    result = await marketSocket.ReceiveAsync(new ArraySegment<byte>(buffer), marketSocketCancellation.Token).ConfigureAwait(false);
+                                    result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), cancellation).ConfigureAwait(false);
                                     ms.Write(buffer, 0, result.Count);
                                 }
                                 message = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
                             }
                         }
-                        await HandleWebSocketMessage(message).ConfigureAwait(false);
+                        if (pending != _authenticationCompletionSource || cancellation.IsCancellationRequested) break;
+                        HandleWebSocketMessage(message, pending);
                     }
                     else if (result.MessageType == WebSocketMessageType.Close) break;
                 }
@@ -1624,20 +1702,24 @@ namespace WFInfo
             catch (Exception ex) { AppMain.AddLog($"WebSocket listener error: {ex.Message}"); }
             finally
             {
-                if (!_intentionalDisconnect && IsJwtLoggedIn())
-                    _ = Task.Run(StartReconnectionProcess);
+                pending.TrySetResult(false);
+                // Failed retries already belong to the backoff loop. Once authenticated,
+                // a new connection owns its own subsequent disconnect.
+                if (Interlocked.CompareExchange(ref _authenticationCompletionSource, null, pending) == pending &&
+                    !_intentionalDisconnect && IsJwtLoggedIn() && (!reconnecting || pending.Task.Result))
+                    _ = StartReconnectionProcess(socket, cancellation);
             }
         }
 
-        private async Task HandleWebSocketMessage(string message)
+        private void HandleWebSocketMessage(string message, TaskCompletionSource<bool> pending)
         {
             try
             {
                 if (message.Contains("app.jwt.expired"))
                 {
                     AppMain.AddLog("WebSocket authentication failed: app.jwt.expired");
-                    _authenticationCompletionSource?.TrySetResult(false);
-                    ExpireJwt();
+                    if (pending == _authenticationCompletionSource) ExpireJwt();
+                    pending.TrySetResult(false);
                     return;
                 }
 
@@ -1653,18 +1735,17 @@ namespace WFInfo
                     if (success)
                     {
                         AppMain.AddLog("WebSocket authentication successful");
-                        _isWebSocketAuthenticated = true;
-                        _authenticationCompletionSource?.TrySetResult(true);
+                        pending.TrySetResult(true);
                     }
                     else
                     {
                         var error = payload?["error"]?.ToString() ?? "Unknown authentication error";
                         AppMain.AddLog($"WebSocket authentication failed: {error}");
-                        _authenticationCompletionSource?.TrySetResult(false);
+                        pending.TrySetResult(false);
                     }
                 }
 
-                if (_isWebSocketAuthenticated)
+                if (pending == _authenticationCompletionSource && IsWebSocketAuthenticated)
                 {
                     var statusPayload = payload?["status"]?.ToString();
                     if (!string.IsNullOrEmpty(statusPayload))
@@ -1674,36 +1755,37 @@ namespace WFInfo
             catch (Exception e) { AppMain.AddLog($"WebSocket message error: {e.Message}"); }
         }
 
-        private async Task StartReconnectionProcess()
+        private async Task StartReconnectionProcess(ClientWebSocket owner, CancellationToken cancellation)
         {
-            lock (_reconnectionLock)
+            for (int attempt = 0; attempt < _reconnectionDelays.Length; attempt++)
             {
-                if (_reconnectionInProgress || _intentionalDisconnect) return;
-                _reconnectionInProgress = true;
-                _reconnectionAttempts = 0;
-            }
-            try
-            {
-                while (_reconnectionAttempts < _reconnectionDelays.Length && !_intentionalDisconnect)
+                try
                 {
-                    _reconnectionAttempts++;
-                    await Task.Delay(_reconnectionDelays[_reconnectionAttempts - 1]);
-                    if (_intentionalDisconnect || !IsJwtLoggedIn()) break;
+                    await Task.Delay(_reconnectionDelays[attempt], cancellation).ConfigureAwait(false);
+                    await _openGate.WaitAsync(cancellation).ConfigureAwait(false);
                     try
                     {
-                        _isWebSocketAuthenticated = false;
-                        bool reconnected = await OpenWebSocket();
-                        if (reconnected) { AppMain.AddLog("WebSocket reconnected"); break; }
+                        // A manual retry can replace this socket during either wait.
+                        // Check ownership inside the same gate that opens the replacement.
+                        if (owner != marketSocket || _intentionalDisconnect || !IsJwtLoggedIn()) return;
+                        if (await OpenWebSocketCore(reconnecting: true).ConfigureAwait(false))
+                        {
+                            AppMain.AddLog("WebSocket reconnected");
+                            return;
+                        }
+                        owner = marketSocket;
                     }
-                    catch (Exception ex) { AppMain.AddLog($"Reconnect attempt {_reconnectionAttempts} error: {ex.Message}"); }
+                    finally { _openGate.Release(); }
                 }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
+                catch (Exception ex) { AppMain.AddLog($"Reconnect attempt {attempt + 1} error: {ex.Message}"); }
             }
-            finally { lock (_reconnectionLock) { _reconnectionInProgress = false; } }
         }
 
         public async Task SetWebsocketStatus(string status)
         {
-            if (!_isWebSocketAuthenticated)
+            int revision = Interlocked.Increment(ref _statusRevision);
+            if (!IsWebSocketAuthenticated)
             {
                 AppMain.AddLog($"WebSocket not connected, reconnecting to set status {status}");
                 if (!await OpenWebSocket())
@@ -1714,35 +1796,33 @@ namespace WFInfo
                 }
             }
 
-            lock (_statusUpdateLock)
-            {
-                if (_statusUpdateInProgress)
-                    return;
+            await SendStatus(marketSocket, status, revision).ConfigureAwait(false);
+        }
 
-                var now = DateTime.UtcNow;
-                if (_lastStatusSent == status && (now - _lastStatusUpdate).TotalMilliseconds < 500)
-                    return;
-
-                _statusUpdateInProgress = true;
-                _lastStatusUpdate = now;
-                _lastStatusSent = status;
-            }
-
+        private async Task SendStatus(ClientWebSocket socket, string status, int revision, bool initial = false)
+        {
+            await _statusGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                var payload = new { route = "@wfm|cmd/status/set", payload = new { status = status } };
-                string message = JsonConvert.SerializeObject(payload);
-                bool success = await SendMessage(message);
-                if (!success)
+                // Skip stale queued requests, including the delayed initial presence.
+                if (socket != marketSocket || !IsWebSocketAuthenticated || revision != Volatile.Read(ref _statusRevision))
+                    return;
+                if (_lastStatusSocket == socket && (initial ||
+                    (_lastStatusSent == status && (DateTime.UtcNow - _lastStatusUpdate).TotalMilliseconds < 500)))
+                    return;
+
+                var payload = new { route = "@wfm|cmd/status/set", payload = new { status } };
+                if (await SendMessage(JsonConvert.SerializeObject(payload), socket).ConfigureAwait(false))
+                {
+                    if (socket != marketSocket) return;
+                    _lastStatusSocket = socket;
+                    _lastStatusSent = status;
+                    _lastStatusUpdate = DateTime.UtcNow;
+                }
+                else
                     AppMain.AddLog($"Failed to set websocket status to: {status}");
             }
-            finally
-            {
-                lock (_statusUpdateLock)
-                {
-                    _statusUpdateInProgress = false;
-                }
-            }
+            finally { _statusGate.Release(); }
         }
 
         public void Disconnect()
@@ -1751,12 +1831,13 @@ namespace WFInfo
             {
                 _intentionalDisconnect = true;
 
-                // Set invisible before disconnect
-                if (marketSocket != null && marketSocket.State == WebSocketState.Open && _isWebSocketAuthenticated && IsJwtLoggedIn())
+                // Never start a new connection just to send the final presence.
+                var closing = marketSocket;
+                if (closing?.State == WebSocketState.Open && IsWebSocketAuthenticated && IsJwtLoggedIn())
                 {
                     try
                     {
-                        var task = SetWebsocketStatus("invisible");
+                        var task = SendStatus(closing, "invisible", Interlocked.Increment(ref _statusRevision));
                         task.Wait(2000);
                     }
                     catch (Exception ex)
@@ -1765,10 +1846,7 @@ namespace WFInfo
                     }
                 }
 
-                _isWebSocketAuthenticated = false;
-
-                if (_authenticationCompletionSource != null && !_authenticationCompletionSource.Task.IsCompleted)
-                    _authenticationCompletionSource.TrySetResult(false);
+                _authenticationCompletionSource?.TrySetResult(false);
                 _authenticationCompletionSource = null;
 
                 marketSocketCancellation?.Cancel();
@@ -1788,6 +1866,7 @@ namespace WFInfo
                     finally
                     {
                         marketSocket = null;
+                        _lastStatusSocket = null;
                         _webSocketListenerTask = null;
                     }
                 }
@@ -1922,27 +2001,33 @@ namespace WFInfo
             }
         }
 
-        public async Task<bool> IsJWTvalid()
+        public enum MarketSessionState { SignedOut, Valid, Expired, Unavailable }
+
+        public async Task<MarketSessionState> CheckMarketSession()
         {
-            if (JWT == null) return false;
+            string token = JWT;
+            if (string.IsNullOrEmpty(token)) return MarketSessionState.SignedOut;
             try
             {
-                using (var request = new HttpRequestMessage
+                using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.warframe.market/v2/me");
+                request.Headers.Add("Authorization", "Bearer " + token);
+                using var response = await client.SendAsync(request);
+                if (!string.Equals(JWT, token, StringComparison.Ordinal))
+                    return MarketSessionState.Unavailable;
+                if (response.StatusCode == HttpStatusCode.OK)
+                    return MarketSessionState.Valid;
+                if (response.StatusCode == HttpStatusCode.Unauthorized)
                 {
-                    RequestUri = new Uri("https://api.warframe.market/v2/me"),
-                    Method = HttpMethod.Get
-                })
-                {
-                    request.Headers.Add("Authorization", "Bearer " + JWT);
-                    var response = await client.SendAsync(request);
-                    return response.StatusCode == HttpStatusCode.OK;
+                    ExpireJwt();
+                    return MarketSessionState.Expired;
                 }
+                AppMain.AddLog($"CheckMarketSession: {(int)response.StatusCode}");
             }
             catch (Exception e)
             {
-                AppMain.AddLog($"IsJWTvalid: {e.Message}");
-                return false;
+                AppMain.AddLog($"CheckMarketSession: {e.Message}");
             }
+            return MarketSessionState.Unavailable;
         }
 
         public async Task<JToken> GetCurrentListing(string primeName)
@@ -1963,31 +2048,39 @@ namespace WFInfo
                     request.Headers.Add("accept", "application/json");
                     request.Headers.Add("platform", "pc");
                     request.Headers.Add("auth_type", "header");
-                    var response = await client.SendAsync(request);
-                    var body = await response.Content.ReadAsStringAsync();
-                    var payload = JsonConvert.DeserializeObject<JObject>(body);
-                    var allOrders = (JArray)payload?["data"];
-                    string itemID = PrimeItemToItemID(primeName);
+                    using var response = await client.SendAsync(request);
+                    if (response.StatusCode != HttpStatusCode.OK)
+                        throw new HttpRequestException($"Orders lookup returned HTTP {(int)response.StatusCode}");
 
-                    if (allOrders != null)
+                    // A null result authorizes a POST. Only a complete, valid order list can prove absence.
+                    var body = await response.Content.ReadAsStringAsync();
+                    using var document = JsonDocument.Parse(body, new() { AllowDuplicateProperties = false });
+                    var payload = document.RootElement;
+                    if (payload.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null)
+                        throw new InvalidDataException("Orders lookup returned an error");
+
+                    string itemID = PrimeItemToItemID(primeName);
+                    JToken match = null;
+                    foreach (var order in payload.GetProperty("data").EnumerateArray())
                     {
-                        foreach (var listing in allOrders)
-                        {
-                            if ((string)listing["type"] == "sell" && itemID == (string)listing?["itemId"])
-                                return listing;
-                        }
-                        return null;
+                        string type = order.GetProperty("type").GetString();
+                        string item = order.GetProperty("itemId").GetString();
+                        string id = order.GetProperty("id").GetString();
+                        int quantity = order.GetProperty("quantity").GetInt32();
+                        if (type is not ("sell" or "buy") || string.IsNullOrWhiteSpace(item) ||
+                            string.IsNullOrWhiteSpace(id) || quantity <= 0 || quantity == int.MaxValue)
+                            throw new InvalidDataException("Invalid order in listing response");
+
+                        if (match == null && type == "sell" && itemID == item)
+                            match = JToken.Parse(order.GetRawText());
                     }
-                    else
-                    {
-                        throw new Exception("No sell orders found: " + payload);
-                    }
+                    return match;
                 }
             }
             catch (Exception e)
             {
                 AppMain.AddLog("GetCurrentListing: " + e.Message);
-                return null;
+                throw new InvalidOperationException("Could not check listings. Nothing posted. Try again.", e);
             }
         }
 

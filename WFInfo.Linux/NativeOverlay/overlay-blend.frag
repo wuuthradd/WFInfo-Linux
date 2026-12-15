@@ -3,7 +3,7 @@
 /* Overlay blend fragment shader.
  *
  * SDR: manual premultiplied alpha blend via input attachment readback.
- * HDR PQ: manual blend in sRGB space via input attachment readback.
+ * HDR PQ: manual blend in linear BT.2020 via input attachment readback.
  * Tile mode (flags bit 0): texture wraps with animated offset.
  * flags bit 1: HDR PQ path.
  * flags bit 4: write premul fg; hardware color-blend composites. */
@@ -57,23 +57,6 @@ float srgb_eotf(float v)
 }
 vec3 srgb_eotf(vec3 v) { return vec3(srgb_eotf(v.r), srgb_eotf(v.g), srgb_eotf(v.b)); }
 
-float srgb_oetf(float v)
-{
-    if (v <= 0.0031308)
-        return v * 12.92;
-    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
-}
-vec3 srgb_oetf(vec3 v) { return vec3(srgb_oetf(v.r), srgb_oetf(v.g), srgb_oetf(v.b)); }
-
-vec3 bt2020_to_bt709(vec3 c)
-{
-    return vec3(
-         1.6605 * c.r - 0.5876 * c.g - 0.0728 * c.b,
-        -0.1246 * c.r + 1.1329 * c.g - 0.0083 * c.b,
-        -0.0182 * c.r - 0.1006 * c.g + 1.1187 * c.b
-    );
-}
-
 vec3 bt709_to_bt2020(vec3 c)
 {
     return vec3(
@@ -104,36 +87,21 @@ void main()
     }
 
     if ((flags & 2) != 0) {
-        /* HDR PQ mode: manual blend in sRGB space */
+        /* HDR PQ mode: preserve the game's wide gamut and luminance. */
+        vec4 bg = subpassLoad(background);
         float a = fg.a;
         if (a < 0.001) {
-            outColor = subpassLoad(background);
+            outColor = bg;
             return;
         }
 
-        vec4 bg = subpassLoad(background);
-
-        /* Background: PQ -> linear BT.2020 (normalized to 10000 nits) */
         vec3 bg_lin2020 = pq_eotf(bg.rgb);
-
-        /* Rescale so paper_white maps to 1.0, then gamut convert to BT.709 */
-        vec3 bg_lin709 = bt2020_to_bt709(bg_lin2020 * (10000.0 / paper_white));
-
-        /* Linear BT.709 -> sRGB */
-        vec3 bg_srgb = srgb_oetf(clamp(bg_lin709, 0.0, 1.0));
-
-        /* Premultiplied alpha blend in sRGB, identical to SDR path */
-        vec3 blended_srgb = fg.rgb + bg_srgb * (1.0 - a);
-
-        /* Encode: sRGB -> linear BT.709 */
-        vec3 res_lin709 = srgb_eotf(blended_srgb);
-
-        /* Linear BT.709 -> linear BT.2020, rescale to PQ normalization */
-        vec3 res_lin2020 = bt709_to_bt2020(res_lin709) * (paper_white / 10000.0);
-
-        /* Linear BT.2020 -> PQ */
-        vec3 result = pq_oetf(res_lin2020);
-        outColor = vec4(result, bg.a);
+        /* Cairo stores premultiplied sRGB. Undo that before decoding the
+         * transfer function, then premultiply again in linear light. */
+        vec3 fg_lin709 = srgb_eotf(clamp(fg.rgb / a, 0.0, 1.0));
+        vec3 fg_lin2020 = bt709_to_bt2020(fg_lin709) * (paper_white / 10000.0);
+        vec3 blended = fg_lin2020 * a + bg_lin2020 * (1.0 - a);
+        outColor = vec4(pq_oetf(blended), bg.a);
     } else {
         /* SDR: manual premultiplied alpha blend via input attachment */
         float a = fg.a;

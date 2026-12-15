@@ -19,11 +19,10 @@ namespace WFInfo.Linux.Services
         private string _logPath;
         private readonly ILogger _logger;
         private readonly IProcessFinder _processFinder;
-        private Process _dbmonProcess;
-        private ManualResetEventSlim _cursorEvent;
-        private PixelPoint? _cursorResult;
-        private ManualResetEventSlim _focusEvent;
-        private bool? _focusResult;
+        private readonly object _dbmonLock = new();
+        private volatile Process _dbmonProcess;
+        private string _expectedReply;
+        private TaskCompletionSource<string> _pendingReply;
         private readonly object _queryLock = new object();
 
         // Trade detection state machine
@@ -145,6 +144,7 @@ namespace WFInfo.Linux.Services
 
         private async Task<DbMonResult> TryRunDbMon(CancellationToken token)
         {
+            Process bridge = null;
             try
             {
                 if (_processFinder != null && !_processFinder.IsRunning)
@@ -203,10 +203,13 @@ namespace WFInfo.Linux.Services
                 }
 
 
-                if (token.IsCancellationRequested) return DbMonResult.GameExited;
-
-                _dbmonProcess = Process.Start(psi);
-                if (_dbmonProcess == null)
+                lock (_dbmonLock)
+                {
+                    if (token.IsCancellationRequested) return DbMonResult.GameExited;
+                    bridge = Process.Start(psi);
+                    _dbmonProcess = bridge;
+                }
+                if (bridge == null)
                     return DbMonResult.Crashed;
 
                 bool ready = false;
@@ -215,7 +218,7 @@ namespace WFInfo.Linux.Services
                     try
                     {
                         string line;
-                        while ((line = _dbmonProcess.StandardError.ReadLine()) != null)
+                        while ((line = bridge.StandardError.ReadLine()) != null)
                         {
                             if (line.Contains("DBMON_READY"))
                             {
@@ -234,7 +237,6 @@ namespace WFInfo.Linux.Services
 
                 if (await Task.WhenAny(readyTask, Task.Delay(10_000, token)) != readyTask || !ready)
                 {
-                    KillDbMon();
                     if (token.IsCancellationRequested) return DbMonResult.GameExited;
                     _logger.AddLog("FileLogCapture: DBMON did not become ready in time");
                     return DbMonResult.Crashed;
@@ -242,7 +244,7 @@ namespace WFInfo.Linux.Services
 
                 _logger.AddLog("FileLogCapture: DBMON bridge active, instant OutputDebugString capture");
 
-                await ReadDbMonOutput(token);
+                await ReadDbMonOutput(bridge, token);
 
                 if (token.IsCancellationRequested) return DbMonResult.GameExited;
 
@@ -255,31 +257,38 @@ namespace WFInfo.Linux.Services
             catch (Exception ex)
             {
                 _logger.AddLog($"FileLogCapture: DBMON failed: {ex.Message}");
-                KillDbMon();
                 return DbMonResult.Crashed;
+            }
+            finally
+            {
+                // A delayed continuation belongs only to the bridge it started.
+                if (bridge != null) KillDbMon(bridge);
             }
         }
 
-        private async Task ReadDbMonOutput(CancellationToken token)
+        private async Task ReadDbMonOutput(Process bridge, CancellationToken token)
         {
             try
             {
-                var reader = _dbmonProcess.StandardOutput;
+                var reader = bridge.StandardOutput;
                 while (!token.IsCancellationRequested)
                 {
                     string line = await reader.ReadLineAsync(token);
-                    if (line == null) break;
+                    if (line == null || token.IsCancellationRequested || bridge != _dbmonProcess) break;
 
                     if (line.Length > 0)
                     {
-                        if (line.StartsWith("CURSOR "))
+                        if (line.StartsWith("CURSOR ") || line.StartsWith("FOCUS "))
                         {
-                            ParseCursorResponse(line);
-                            continue;
-                        }
-                        if (line.StartsWith("FOCUS "))
-                        {
-                            ParseFocusResponse(line);
+                            lock (_dbmonLock)
+                            {
+                                if (bridge == _dbmonProcess && _pendingReply != null &&
+                                    line.StartsWith(_expectedReply, StringComparison.Ordinal))
+                                {
+                                    _pendingReply.TrySetResult(line);
+                                    _pendingReply = null;
+                                }
+                            }
                             continue;
                         }
                         if (line.Contains("Got rewards"))
@@ -299,30 +308,6 @@ namespace WFInfo.Linux.Services
             {
                 _logger.AddLog($"FileLogCapture: DBMON read error: {ex.Message}");
             }
-        }
-
-        private void ParseCursorResponse(string line)
-        {
-            var parts = line.Split(' ');
-            if (parts.Length >= 3
-                && int.TryParse(parts[1], out int x)
-                && int.TryParse(parts[2], out int y))
-            {
-                _cursorResult = new PixelPoint(x, y);
-            }
-            else
-            {
-                _cursorResult = null;
-            }
-            try { _cursorEvent?.Set(); }
-            catch (ObjectDisposedException) { }
-        }
-
-        private void ParseFocusResponse(string line)
-        {
-            _focusResult = line.Length >= 7 && line[6] == '1';
-            try { _focusEvent?.Set(); }
-            catch (ObjectDisposedException) { }
         }
 
         private void HandleWhisperLine(string line)
@@ -492,35 +477,8 @@ namespace WFInfo.Linux.Services
         /// </summary>
         public bool? QueryFocusState()
         {
-            if (_dbmonProcess == null || _dbmonProcess.HasExited)
-                return null;
-
-            lock (_queryLock)
-            {
-                _focusResult = null;
-                _focusEvent = new ManualResetEventSlim(false);
-                try
-                {
-                    _dbmonProcess.StandardInput.WriteLine("FOCUS");
-                    _dbmonProcess.StandardInput.Flush();
-                    if (!_focusEvent.Wait(200))
-                    {
-                        _logger.AddLog("FileLogCapture: DBMON focus query timeout");
-                        return null;
-                    }
-                    return _focusResult;
-                }
-                catch (Exception ex)
-                {
-                    _logger.AddLog($"FileLogCapture: DBMON focus query failed: {ex.Message}");
-                    return null;
-                }
-                finally
-                {
-                    _focusEvent.Dispose();
-                    _focusEvent = null;
-                }
-            }
+            var line = Query("FOCUS");
+            return line == null ? null : line.Length >= 7 && line[6] == '1';
         }
 
         /// <summary>
@@ -529,33 +487,64 @@ namespace WFInfo.Linux.Services
         /// </summary>
         public PixelPoint? QueryCursorPosition()
         {
-            if (_dbmonProcess == null || _dbmonProcess.HasExited)
-                return null;
+            var parts = Query("CURSOR")?.Split(' ');
+            if (parts is { Length: >= 3 }
+                && int.TryParse(parts[1], out int x)
+                && int.TryParse(parts[2], out int y))
+                return new PixelPoint(x, y);
+            return null;
+        }
 
+        private Task<string> SendQuery(Process bridge, string command)
+        {
+            var reply = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_dbmonLock)
+            {
+                if (bridge != _dbmonProcess) return Task.FromResult<string>(null);
+                _expectedReply = command + " ";
+                _pendingReply = reply;
+            }
+            bridge.StandardInput.WriteLine(command);
+            bridge.StandardInput.Flush();
+            return reply.Task;
+        }
+
+        private string Query(string command)
+        {
+            const int timeoutMs = 200;
             lock (_queryLock)
             {
-                _cursorResult = null;
-                _cursorEvent = new ManualResetEventSlim(false);
+                Process bridge;
+                Task barrier;
+                lock (_dbmonLock)
+                {
+                    bridge = _dbmonProcess;
+                    if (bridge == null) return null;
+                    barrier = _pendingReply?.Task;
+                }
+
                 try
                 {
-                    _dbmonProcess.StandardInput.WriteLine("CURSOR");
-                    _dbmonProcess.StandardInput.Flush();
-                    if (!_cursorEvent.Wait(200))
-                    {
-                        _logger.AddLog("FileLogCapture: DBMON cursor query timeout");
-                        return null;
-                    }
-                    return _cursorResult;
+                    var start = Stopwatch.GetTimestamp();
+                    if (barrier != null && !barrier.Wait(timeoutMs)) return null;
+                    if (bridge.HasExited) return null;
+                    var reply = SendQuery(bridge, command);
+                    int remaining = Math.Max(0, timeoutMs - (int)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                    if (reply.Wait(remaining))
+                        return bridge == _dbmonProcess ? reply.Result : null;
+
+                    // DBMON answers in order, without IDs. The other reply type
+                    // marks the end of the stale request, even if the original
+                    // reply was lost. Waiting for it counts against the next timeout.
+                    _ = SendQuery(bridge, command == "CURSOR" ? "FOCUS" : "CURSOR");
+                    _logger.AddLog($"FileLogCapture: DBMON {command} query timeout");
+                    return null;
                 }
                 catch (Exception ex)
                 {
-                    _logger.AddLog($"FileLogCapture: DBMON cursor query failed: {ex.Message}");
+                    if (ex is IOException) KillDbMon(bridge); // Ambiguous partial write.
+                    _logger.AddLog($"FileLogCapture: DBMON {command} query failed: {ex.Message}");
                     return null;
-                }
-                finally
-                {
-                    _cursorEvent.Dispose();
-                    _cursorEvent = null;
                 }
             }
         }
@@ -740,16 +729,24 @@ namespace WFInfo.Linux.Services
             return path;
         }
 
-        private void KillDbMon()
+        private void KillDbMon(Process owner = null)
         {
+            Process bridge;
+            lock (_dbmonLock)
+            {
+                bridge = _dbmonProcess;
+                if (bridge == null || (owner != null && owner != bridge)) return;
+                _dbmonProcess = null;
+                _pendingReply?.TrySetResult(null);
+                _pendingReply = null;
+            }
+
             try
             {
-                if (_dbmonProcess != null && !_dbmonProcess.HasExited)
-                    _dbmonProcess.Kill(true);
+                if (!bridge.HasExited) bridge.Kill(true);
             }
             catch { }
-            _dbmonProcess?.Dispose();
-            _dbmonProcess = null;
+            finally { bridge.Dispose(); }
         }
 
         #endregion

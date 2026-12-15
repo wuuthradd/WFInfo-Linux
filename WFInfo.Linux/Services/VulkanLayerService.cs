@@ -40,9 +40,8 @@ namespace WFInfo.Linux.Services
         private NetworkStream _stream;
         private readonly object _lock = new object();
         private bool _disposed;
-        private Thread _readerThread;
-        private volatile bool _readerRunning;
-        private volatile bool _captureBusy;
+        private CancellationTokenSource _snapItPoll;
+        private bool _snapItCancelling;
 
         /// <summary>Fired when the Vulkan layer sends a snapit result or cancellation.</summary>
         public event Action<SnapItResult> OnSnapItResult;
@@ -78,6 +77,7 @@ namespace WFInfo.Linux.Services
         {
             lock (_lock)
             {
+                if (_disposed) return false;
                 if (_socket != null && _socket.Connected)
                     return true;
 
@@ -108,11 +108,13 @@ namespace WFInfo.Linux.Services
 
         private void Disconnect()
         {
-            StopEventPoller();
+            bool hadSelection = StopEventPoller();
             try { _stream?.Dispose(); } catch { }
             try { _socket?.Dispose(); } catch { }
             _stream = null;
             _socket = null;
+            if (hadSelection)
+                OnSnapItResult?.Invoke(new SnapItResult { Cancelled = true });
         }
 
         private bool EnsureConnected()
@@ -139,7 +141,6 @@ namespace WFInfo.Linux.Services
                     return Task.FromResult(bitmaps);
                 }
 
-                _captureBusy = true;
                 try
                 {
                     SendLine("{\"cmd\":\"capture\"}");
@@ -254,10 +255,6 @@ namespace WFInfo.Linux.Services
                     _logger.AddLog($"VulkanLayerService: capture failed: {ex.Message}");
                     Disconnect();
                 }
-                finally
-                {
-                    _captureBusy = false;
-                }
             }
 
             return Task.FromResult(bitmaps);
@@ -352,86 +349,109 @@ namespace WFInfo.Linux.Services
             SendCommand($"{{\"cmd\":\"highlight\",\"id\":{id},\"type\":{JsonEscape(type)}}}");
         }
 
+        public void HideOverlay(int id)
+        {
+            SendCommand($"{{\"cmd\":\"hide\",\"id\":{id}}}");
+        }
+
         public void HideAll()
         {
             SendCommand("{\"cmd\":\"hide_all\"}");
         }
 
-        public void StartSnapIt(int gameWidth, int gameHeight)
+        public bool StartSnapIt(int gameWidth, int gameHeight)
         {
-            SendCommand($"{{\"cmd\":\"snapit\",\"w\":{gameWidth},\"h\":{gameHeight}}}");
-            StartEventPoller();
-        }
-
-        public void CancelSnapIt()
-        {
-            SendCommand("{\"cmd\":\"cancel_snapit\"}");
-            StopEventPoller();
-        }
-
-        // ---- Async event polling for snapit results ----
-
-        private void StartEventPoller()
-        {
-            StopEventPoller();
-            _readerRunning = true;
-            _readerThread = new Thread(EventPollerLoop)
+            lock (_lock)
             {
-                Name = "VkLayerEventPoller",
-                IsBackground = true
-            };
-            _readerThread.Start();
+                if (_snapItPoll != null || !SendCommand($"{{\"cmd\":\"snapit\",\"w\":{gameWidth},\"h\":{gameHeight}}}"))
+                    return false;
+                _snapItPoll = new CancellationTokenSource();
+                var token = _snapItPoll.Token;
+                _ = Task.Run(() => EventPollerLoop(token));
+                return true;
+            }
         }
 
-        private void StopEventPoller()
+        public bool CancelSnapIt()
         {
-            _readerRunning = false;
-            _readerThread?.Join(2000);
-            _readerThread = null;
-        }
-
-        /// <summary>
-        /// Polls the socket for async events (snapit_result, snapit_cancel).
-        /// Runs only while snapit is active. Pauses during capture (held by _lock).
-        /// </summary>
-        private void EventPollerLoop()
-        {
-            var buf = new byte[4096];
-            var sb = new StringBuilder();
-            while (_readerRunning)
+            lock (_lock)
             {
-                Thread.Sleep(50);
-                if (_captureBusy) continue;
+                // The native cancel event ends polling. Keep reading until the ack,
+                // so it cannot be mistaken for the next selection's cancellation.
+                if (_snapItPoll == null) return false;
+                if (_snapItCancelling) return true;
+                if (!SendCommand("{\"cmd\":\"cancel_snapit\"}", retry: false) || _snapItPoll == null) return false;
+
+                _snapItCancelling = true;
+                _ = WaitForSnapItCancel(_snapItPoll.Token);
+                return true;
+            }
+        }
+
+        private async Task WaitForSnapItCancel(CancellationToken token)
+        {
+            try
+            {
+                await Task.Delay(2000, token).ConfigureAwait(false);
                 lock (_lock)
                 {
-                    if (_socket == null || !_socket.Connected) continue;
-                    try
-                    {
-                        if (!_socket.Poll(0, SelectMode.SelectRead)) continue;
-                        int n = _socket.Receive(buf, 0, buf.Length, SocketFlags.None);
-                        if (n <= 0) continue;
-
-                        sb.Append(Encoding.UTF8.GetString(buf, 0, n));
-                        string all = sb.ToString();
-                        int lastNl = all.LastIndexOf('\n');
-                        if (lastNl < 0) continue;
-
-                        string complete = all.Substring(0, lastNl);
-                        sb.Clear();
-                        if (lastNl + 1 < all.Length)
-                            sb.Append(all.Substring(lastNl + 1));
-
-                        foreach (string raw in complete.Split('\n'))
-                        {
-                            string line = raw.Trim();
-                            if (line.Length == 0) continue;
-                            if (line.Contains("snapit_result") || line.Contains("snapit_cancel"))
-                                HandleAsyncEvent(line);
-                        }
-                    }
-                    catch { }
+                    if (!token.IsCancellationRequested)
+                        Disconnect();
                 }
             }
+            catch (OperationCanceledException) { }
+        }
+
+        // Always called under _lock. Don't wait for a reader that may need _lock.
+        private bool StopEventPoller()
+        {
+            if (_snapItPoll == null) return false;
+            _snapItPoll.Cancel();
+            _snapItPoll.Dispose();
+            _snapItPoll = null;
+            _snapItCancelling = false;
+            return true;
+        }
+
+        private async Task EventPollerLoop(CancellationToken token)
+        {
+            try
+            {
+                while (true)
+                {
+                    await Task.Delay(50, token).ConfigureAwait(false);
+                    lock (_lock)
+                    {
+                        if (token.IsCancellationRequested) return;
+                        try
+                        {
+                            if (_socket == null || !_socket.Connected)
+                            {
+                                Disconnect();
+                                return;
+                            }
+                            if (!_socket.Poll(0, SelectMode.SelectRead)) continue;
+
+                            // Consume an entire line while holding the same lock as the
+                            // synchronous readers, so partial events cannot split between them.
+                            string line = ReadLine(_stream);
+                            if (line == null)
+                            {
+                                Disconnect();
+                                return;
+                            }
+                            HandleAsyncEvent(line);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.AddLog($"VulkanLayerService: SnapIt event read failed: {ex.Message}");
+                            Disconnect();
+                            return;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
         }
 
         private void HandleAsyncEvent(string line)
@@ -440,10 +460,11 @@ namespace WFInfo.Linux.Services
             {
                 if (line.Contains("snapit_result"))
                 {
-                    _readerRunning = false;
+                    bool cancelled = _snapItCancelling;
+                    if (!StopEventPoller()) return;
                     var result = new SnapItResult
                     {
-                        Cancelled = false,
+                        Cancelled = cancelled,
                         X = ParseJsonInt(line, "\"x\":", 0),
                         Y = ParseJsonInt(line, "\"y\":", 0),
                         Width = ParseJsonInt(line, "\"w\":", 0),
@@ -456,7 +477,7 @@ namespace WFInfo.Linux.Services
                 }
                 else if (line.Contains("snapit_cancel"))
                 {
-                    _readerRunning = false;
+                    if (!StopEventPoller()) return;
                     _logger.AddLog("VulkanLayerService: SnapIt cancelled");
                     OnSnapItResult?.Invoke(new SnapItResult { Cancelled = true });
                 }
@@ -563,7 +584,7 @@ namespace WFInfo.Linux.Services
 
         // ---- IPC helpers ----
 
-        private void SendCommand(string json)
+        private bool SendCommand(string json, bool retry = true)
         {
             lock (_lock)
             {
@@ -571,22 +592,27 @@ namespace WFInfo.Linux.Services
                 {
                     if (IsStale)
                         AppMain.StatusUpdate("Vulkan layer outdated, restart Warframe to apply updates", 1);
-                    return;
+                    return false;
                 }
                 try
                 {
                     SendLine(json);
+                    return true;
                 }
                 catch (Exception)
                 {
-                    // Reconnect and retry once
                     Disconnect();
-                    if (!Connect()) return;
-                    try { SendLine(json); }
-                    catch (Exception ex2)
+                    if (!retry || !EnsureConnected()) return false;
+                    try
                     {
-                        _logger.AddLog($"VulkanLayerService: send failed: {ex2.Message}");
+                        SendLine(json);
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.AddLog($"VulkanLayerService: send failed: {ex.Message}");
                         Disconnect();
+                        return false;
                     }
                 }
             }
@@ -664,27 +690,12 @@ namespace WFInfo.Linux.Services
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-
-            // Stop the poller before acquiring the lock so the join doesn't
-            // deadlock against EventPollerLoop which also acquires _lock.
-            _readerRunning = false;
-            _readerThread?.Join(2000);
-            _readerThread = null;
-
             lock (_lock)
             {
-                try
-                {
-                    SendLine("{\"cmd\":\"quit\"}");
-                }
-                catch { }
-                // Disconnect without calling StopEventPoller again (already stopped above)
-                try { _stream?.Dispose(); } catch { }
-                try { _socket?.Dispose(); } catch { }
-                _stream = null;
-                _socket = null;
+                if (_disposed) return;
+                _disposed = true;
+                try { SendLine("{\"cmd\":\"quit\"}"); } catch { }
+                Disconnect();
             }
         }
     }

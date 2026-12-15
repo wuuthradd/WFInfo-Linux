@@ -358,19 +358,15 @@ namespace WFInfo.Linux.Views
                 return;
             }
 
-            if (AppMain.dataBase.PrimeRewards == null || AppMain.dataBase.PrimeRewards.Count == 0)
+            var (rewards, selectedIndex) = AppMain.dataBase.TakeRecordedRewards();
+            if (rewards.Count == 0)
             {
                 AppMain.StatusUpdate("No recorded rewards found", 2);
                 return;
             }
 
-            AppMain.AddLog($"CreateListing: opening listing helper with {AppMain.dataBase.PrimeRewards.Count} reward screen(s)");
-            App.ShowListingHelper(
-                new List<List<string>>(AppMain.dataBase.PrimeRewards),
-                AppMain.dataBase.SelectedRewardIndex);
-
-            AppMain.dataBase.PrimeRewards.Clear();
-            AppMain.dataBase.SelectedRewardIndex = 0;
+            AppMain.AddLog($"CreateListing: opening listing helper with {rewards.Count} reward screen(s)");
+            App.ShowListingHelper(rewards, selectedIndex);
         }
 
         private void SearchIt_Click(object sender, RoutedEventArgs e)

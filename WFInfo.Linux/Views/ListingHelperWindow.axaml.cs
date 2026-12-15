@@ -39,6 +39,7 @@ namespace WFInfo.Linux.Views
         public ListingHelperWindow()
         {
             InitializeComponent();
+            Closed += (_, _) => _listingLookupVersion++;
         }
 
         public void LoadRewards(List<List<string>> rewards, short selectedIdx)
@@ -53,54 +54,57 @@ namespace WFInfo.Linux.Views
                 _screens.Add(new ScreenEntry { Status = "", Rewards = collection });
             }
 
-            if (_screens.Count > 0)
+            if (_screens.Count > 0 && !_posting)
             {
-                SetScreen(0);
+                SetScreen(_pageIndex);
                 UpdateNavigation();
-                LoadSelectedItemListings();
+                _ = LoadSelectedItemListings();
             }
         }
 
-        private void LoadSelectedItemListings()
+        private int GetRewardIndex(int comboIndex) =>
+            comboIndex >= 0 && comboIndex < _comboIndexMap.Count ? _comboIndexMap[comboIndex] : -1;
+
+        private async Task LoadSelectedItemListings()
         {
+            long version = ++_listingLookupVersion;
             if (_pageIndex >= _screens.Count) return;
             var screen = _screens[_pageIndex];
-            int comboIdx = RewardCombo.SelectedIndex;
-            int rewardIdx = comboIdx >= 0 && comboIdx < _comboIndexMap.Count
-                ? _comboIndexMap[comboIdx] : 0;
-            if (rewardIdx < 0 || rewardIdx >= screen.Rewards.PrimeNames.Count) return;
+            int rewardIdx = GetRewardIndex(RewardCombo.SelectedIndex);
+            if (rewardIdx < 0 || screen.Status == "successful") return;
 
             string primeName = screen.Rewards.PrimeNames[rewardIdx];
-            if (IsItemBanned(primeName)) return;
-
-            if (screen.Rewards.MarketResults[rewardIdx] != null) return;
+            if (IsItemBanned(primeName) || screen.Rewards.MarketResults[rewardIdx] != null) return;
 
             ConfirmButton.IsEnabled = false;
-
-            Task.Run(async () =>
+            PriceBox.IsEnabled = false;
+            JObject result = null;
+            short topPlat = 0;
+            try
             {
-                try
-                {
-                    var result = await AppMain.dataBase.GetTopListings(primeName);
-                    short topPlat = 0;
-                    var sellOrders = result?["data"]?["sell"];
-                    if (sellOrders != null && sellOrders.HasValues)
-                        topPlat = sellOrders.First.Value<short>("platinum");
+                result = await AppMain.dataBase.GetTopListings(primeName);
+                var sellOrders = result?["data"]?["sell"];
+                if (sellOrders != null && sellOrders.HasValues)
+                    topPlat = sellOrders.First.Value<short>("platinum");
+            }
+            catch (Exception ex)
+            {
+                AppMain.AddLog($"AutoList: GetTopListings failed for {primeName}: {ex.Message}");
+            }
 
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        screen.Rewards.MarketResults[rewardIdx] = result;
-                        screen.Rewards.PlatinumValues[rewardIdx] = topPlat;
-                        SetListings(comboIdx);
-                    });
-                }
-                catch (Exception ex)
-                {
-                    AppMain.AddLog($"AutoList: GetTopListings failed for {primeName}: {ex.Message}");
-                    Dispatcher.UIThread.Post(() => ConfirmButton.IsEnabled = true);
-                }
-            });
+            if (version != _listingLookupVersion || _pageIndex >= _screens.Count ||
+                !ReferenceEquals(screen, _screens[_pageIndex]) ||
+                rewardIdx != GetRewardIndex(RewardCombo.SelectedIndex) || _posting)
+                return;
+
+            screen.Rewards.MarketResults[rewardIdx] = result;
+            screen.Rewards.PlatinumValues[rewardIdx] = topPlat;
+            SetListings(RewardCombo.SelectedIndex);
         }
+
+        private long _listingLookupVersion;
+        private ScreenEntry _pricedScreen;
+        private int _pricedReward = -1;
 
         private static readonly string[] _bannedKeywords = { "kuva", "exilus", "riven", "ayatan", "forma" };
 
@@ -134,10 +138,7 @@ namespace WFInfo.Linux.Views
             }
             else
             {
-                int origIdx = Math.Min(screen.Rewards.RewardIndex, screen.Rewards.PrimeNames.Count - 1);
-                int filteredIdx = _comboIndexMap.IndexOf(origIdx);
-                if (filteredIdx < 0) filteredIdx = 0;
-                RewardCombo.SelectedIndex = Math.Min(filteredIdx, filtered.Count - 1);
+                RewardCombo.SelectedIndex = _comboIndexMap.IndexOf(screen.Rewards.RewardIndex);
             }
 
             UpdateStatus(screen.Status);
@@ -149,9 +150,20 @@ namespace WFInfo.Linux.Views
         {
             if (_pageIndex >= _screens.Count) return;
             var screen = _screens[_pageIndex];
-            int index = comboIndex >= 0 && comboIndex < _comboIndexMap.Count
-                ? _comboIndexMap[comboIndex] : comboIndex;
-            if (index < 0 || index >= screen.Rewards.MarketResults.Count) return;
+            int index = GetRewardIndex(comboIndex);
+            _pricedScreen = null;
+            _pricedReward = -1;
+            if (index < 0 || index >= screen.Rewards.MarketResults.Count)
+            {
+                PriceBox.Text = "";
+                PriceBox.IsEnabled = false;
+                ConfirmButton.IsEnabled = false;
+                PopulateTopListings(null);
+                return;
+            }
+
+            _pricedScreen = screen;
+            _pricedReward = index;
 
             bool listed = screen.Status == "successful";
 
@@ -372,17 +384,20 @@ namespace WFInfo.Linux.Views
         {
             if (_updating || RewardCombo.SelectedIndex < 0) return;
             SetListings(RewardCombo.SelectedIndex);
-            LoadSelectedItemListings();
+            _ = LoadSelectedItemListings();
         }
 
         private void Confirm_Click(object sender, RoutedEventArgs e)
         {
-            if (_posting) return;
+            if (_posting || !ConfirmButton.IsEnabled) return;
             if (_pageIndex >= _screens.Count) return;
             var screen = _screens[_pageIndex];
 
-            string primeItem = RewardCombo.SelectedItem as string;
-            if (string.IsNullOrEmpty(primeItem)) return;
+            int comboIdx = RewardCombo.SelectedIndex;
+            int rewardIdx = GetRewardIndex(comboIdx);
+            if (rewardIdx < 0 || !ReferenceEquals(_pricedScreen, screen) || _pricedReward != rewardIdx) return;
+            string primeItem = screen.Rewards.PrimeNames[rewardIdx];
+            if (string.IsNullOrEmpty(primeItem) || IsItemBanned(primeItem) || screen.Status == "successful") return;
 
             if (!int.TryParse(PriceBox.Text, out int platinum) || platinum <= 0)
             {
@@ -410,7 +425,7 @@ namespace WFInfo.Linux.Views
                         if (success)
                         {
                             screen.ListedPrice = platinum;
-                            screen.ListedComboIndex = RewardCombo.SelectedIndex;
+                            screen.ListedComboIndex = comboIdx;
                             MyListingsWindow.ReloadIfOpen();
                         }
                         UpdateStatus(screen.Status);
@@ -448,6 +463,7 @@ namespace WFInfo.Linux.Views
 
         private void Cancel_Click(object sender, RoutedEventArgs e)
         {
+            if (_posting) return;
             if (_screens.Count <= 1)
             {
                 Close();
@@ -467,6 +483,7 @@ namespace WFInfo.Linux.Views
                 SetScreen(_pageIndex);
             }
             UpdateNavigation();
+            _ = LoadSelectedItemListings();
         }
 
         private void Back_Click(object sender, RoutedEventArgs e)
@@ -476,7 +493,7 @@ namespace WFInfo.Linux.Views
                 _pageIndex--;
                 SetScreen(_pageIndex);
                 UpdateNavigation();
-                LoadSelectedItemListings();
+                _ = LoadSelectedItemListings();
             }
         }
 
@@ -487,13 +504,16 @@ namespace WFInfo.Linux.Views
                 _pageIndex++;
                 SetScreen(_pageIndex);
                 UpdateNavigation();
-                LoadSelectedItemListings();
+                _ = LoadSelectedItemListings();
             }
         }
 
         private void ShowLoading()
         {
             CancelButton.Content = "loading";
+            CancelButton.IsEnabled = false;
+            RewardCombo.IsEnabled = false;
+            PriceBox.IsEnabled = false;
             NextButton.IsEnabled = false;
             BackButton.IsEnabled = false;
         }
@@ -501,6 +521,7 @@ namespace WFInfo.Linux.Views
         private void ShowFinished()
         {
             CancelButton.Content = "Skip";
+            CancelButton.IsEnabled = true;
             UpdateNavigation();
         }
 

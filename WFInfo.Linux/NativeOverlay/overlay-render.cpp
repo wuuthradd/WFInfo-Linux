@@ -924,6 +924,10 @@ void process_line(const char *line)
             send_overlay_event("{\"event\":\"snapit_cancel\"}\n");
             snapit_teardown();
         }
+    } else if (strcmp(cmd, "reset_snapit") == 0) {
+        /* Internal session change from the layer; no event for the new client. */
+        if (snapit.active)
+            snapit_teardown();
     } else if (strcmp(cmd, "rw_show") == 0) {
         char name[256], plat[64], ducats[64], owned[64], volume[128], set_plat[64], hl[32];
         json_get_string(line, "name", name, sizeof(name));

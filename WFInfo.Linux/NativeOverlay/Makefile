@@ -35,7 +35,7 @@ libwfinfo_overlay.so: overlay-plugin.cpp vklayer-composite.cpp overlay-render.cp
 	$(CXX) -o $@ overlay-plugin.cpp vklayer-composite.cpp overlay-render.cpp \
 		$(CXXFLAGS) $(LDFLAGS)
 
-libwfinfo_vk.so: wfinfo-vklayer.cpp vklayer-composite.hpp overlay-plugin.hpp ipc-json.hpp $(SHADER_INCS)
+libwfinfo_vk.so: wfinfo-vklayer.cpp vklayer-composite.hpp overlay-plugin.hpp ipc-json.hpp hdr-capture.hpp $(SHADER_INCS)
 	$(CXX) -o $@ wfinfo-vklayer.cpp $(STUBFLAGS) $(STUBLDFLAGS)
 
 debug: CXXFLAGS := $(filter-out -O2,$(CXXFLAGS)) -g -O0 \

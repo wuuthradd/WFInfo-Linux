@@ -4,6 +4,7 @@ using System.IO;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 using Tesseract;
 using WFInfo.Settings;
@@ -13,12 +14,15 @@ namespace WFInfo.Services
 {
     public class TesseractService : ITesseractService, IDisposable
     {
+        private readonly Lock _engineGate = new();
+        private bool _disposed;
+
+        public Lock.Scope AcquireEngines() => _engineGate.EnterScope();
         public TesseractEngine FirstEngine { get; private set; }
-        public TesseractEngine[] Engines { get; } = new TesseractEngine[4];
+        public TesseractEngine[] Engines { get; private set; } = Array.Empty<TesseractEngine>();
         public TesseractEngine NumbersOnlyEngine { get; private set; }
 
         private readonly IReadOnlyApplicationSettings _settings;
-        private string Locale => _settings.Locale;
         private string DataPath;
 
         private const string DefaultWhitelist = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -38,9 +42,9 @@ namespace WFInfo.Services
                 SetupLinuxNativeLibs();
         }
 
-        private TesseractEngine CreateEngine()
+        private TesseractEngine CreateEngine(string locale)
         {
-            var engine = new TesseractEngine(DataPath, Locale);
+            var engine = new TesseractEngine(DataPath, locale);
 
             engine.SetVariable("tessedit_zero_rejection", "false");
             engine.SetVariable("tessedit_write_rep_codes", "false");
@@ -52,7 +56,7 @@ namespace WFInfo.Services
             engine.SetVariable("language_model_penalty_case_bad", "0.4");
             engine.SetVariable("thresholding_method", "0");
 
-            if (Locale == "ko" || Locale == "zh-hans" || Locale == "zh-hant")
+            if (locale == "ko" || locale == "zh-hans" || locale == "zh-hant")
             {
                 engine.SetVariable("textord_noise_normratio", "2.0");
                 engine.SetVariable("chop_enable", "0");
@@ -63,7 +67,7 @@ namespace WFInfo.Services
                 engine.SetVariable("user_defined_dpi", "300");
                 engine.SetVariable("segment_nonalphabetic_script", "1");
             }
-            else if (Locale == "en")
+            else if (locale == "en")
             {
                 engine.SetVariable("load_system_dawg", "false");
                 engine.SetVariable("load_freq_dawg", "false");
@@ -74,7 +78,7 @@ namespace WFInfo.Services
             string whitelist;
             try
             {
-                var processor = LanguageProcessorFactory.GetProcessor(Locale);
+                var processor = LanguageProcessorFactory.GetProcessor(locale);
                 whitelist = processor?.CharacterWhitelist ?? DefaultWhitelist;
             }
             catch (InvalidOperationException)
@@ -86,9 +90,9 @@ namespace WFInfo.Services
             return engine;
         }
 
-        private TesseractEngine CreateNumbersOnlyEngine()
+        private TesseractEngine CreateNumbersOnlyEngine(string locale)
         {
-            var engine = new TesseractEngine(DataPath, Locale);
+            var engine = new TesseractEngine(DataPath, locale);
             engine.SetVariable("tessedit_char_whitelist", NumbersOnlyWhitelist);
             engine.SetVariable("tessedit_zero_rejection", "false");
             engine.SetVariable("preserve_interword_spaces", "0");
@@ -97,26 +101,19 @@ namespace WFInfo.Services
 
         public void Init()
         {
-            DownloadTessdata();
+            var locale = _settings.Locale;
+            DownloadTessdata(locale);
             try
             {
-                LoadEngines();
-                FirstEngine?.Dispose();
-                FirstEngine = CreateEngine();
-                NumbersOnlyEngine?.Dispose();
-                NumbersOnlyEngine = CreateNumbersOnlyEngine();
+                LoadEngines(locale);
                 AppMain.AddLog("TesseractService.Init() completed successfully");
             }
             catch (TesseractException ex) when (TryFallbackDataPath())
             {
                 // Retry with ASCII-safe fallback path (non-ASCII home dirs break Tesseract)
                 AppMain.AddLog($"TesseractService: primary path failed ({ex.Message}), retrying with fallback: {DataPath}");
-                DownloadTessdata();
-                LoadEngines();
-                FirstEngine?.Dispose();
-                FirstEngine = CreateEngine();
-                NumbersOnlyEngine?.Dispose();
-                NumbersOnlyEngine = CreateNumbersOnlyEngine();
+                DownloadTessdata(locale);
+                LoadEngines(locale);
                 AppMain.AddLog("TesseractService.Init() succeeded with fallback path");
             }
             catch (Exception ex)
@@ -297,26 +294,45 @@ namespace WFInfo.Services
             }
         }
 
-        private void LoadEngines()
+        private void LoadEngines(string locale)
         {
-            for (var i = 0; i < 4; i++)
+            var workers = new TesseractEngine[4];
+            TesseractEngine first = null, numbers = null;
+            try
             {
-                Engines[i]?.Dispose();
-                Engines[i] = CreateEngine();
+                // Build off the scan path. A partial reload never replaces a working set.
+                for (int i = 0; i < workers.Length; i++)
+                    workers[i] = CreateEngine(locale);
+                first = CreateEngine(locale);
+                numbers = CreateNumbersOnlyEngine(locale);
+
+                using (AcquireEngines())
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    (workers, Engines) = (Engines, workers);
+                    (first, FirstEngine) = (FirstEngine, first);
+                    (numbers, NumbersOnlyEngine) = (NumbersOnlyEngine, numbers);
+                }
+            }
+            finally
+            {
+                // On success these are the retired engines, otherwise the incomplete set.
+                foreach (var engine in workers) engine?.Dispose();
+                first?.Dispose();
+                numbers?.Dispose();
             }
         }
 
         public void ReloadEngines()
         {
-            DownloadTessdata();
-            LoadEngines();
-            FirstEngine?.Dispose();
-            FirstEngine = CreateEngine();
-            NumbersOnlyEngine?.Dispose();
-            NumbersOnlyEngine = CreateNumbersOnlyEngine();
+            using (AcquireEngines())
+                ObjectDisposedException.ThrowIf(_disposed, this);
+            var locale = _settings.Locale;
+            DownloadTessdata(locale);
+            LoadEngines(locale);
         }
 
-        private void DownloadTessdata()
+        private void DownloadTessdata(string locale)
         {
             string traineddata_hotlink_prefix = "https://raw.githubusercontent.com/WFCD/WFinfo/libs/tessdata/";
             var traineddata_checksums = new Dictionary<string, string>
@@ -335,21 +351,21 @@ namespace WFInfo.Services
                 {"zh-hant", "5865dded9ef6d035c165fb14317f1402"},
             };
 
-            if (!traineddata_checksums.TryGetValue(Locale, out string expectedChecksum))
+            if (!traineddata_checksums.TryGetValue(locale, out string expectedChecksum))
             {
-                AppMain.AddLog($"Unsupported locale '{Locale}', no traineddata checksum, skipping download");
+                AppMain.AddLog($"Unsupported locale '{locale}', no traineddata checksum, skipping download");
                 return;
             }
 
-            string traineddata_hotlink = traineddata_hotlink_prefix + Locale + ".traineddata";
-            string localPath = Path.Combine(DataPath, Locale + ".traineddata");
+            string traineddata_hotlink = traineddata_hotlink_prefix + locale + ".traineddata";
+            string localPath = Path.Combine(DataPath, locale + ".traineddata");
 
             if (File.Exists(localPath) && GetMD5hash(localPath) == expectedChecksum)
                 return;
 
             try
             {
-                AppMain.AddLog($"Downloading tessdata for locale '{Locale}'...");
+                AppMain.AddLog($"Downloading tessdata for locale '{locale}'...");
                 using var client = new HttpClient();
                 client.DefaultRequestHeaders.UserAgent.ParseAdd("WFInfo/" + AppMain.BuildVersion);
                 var data = client.GetByteArrayAsync(traineddata_hotlink).GetAwaiter().GetResult();
@@ -358,7 +374,7 @@ namespace WFInfo.Services
             }
             catch (Exception ex)
             {
-                AppMain.AddLog($"Failed to download traineddata for '{Locale}': {ex.Message}");
+                AppMain.AddLog($"Failed to download traineddata for '{locale}': {ex.Message}");
             }
         }
 
@@ -372,13 +388,12 @@ namespace WFInfo.Services
 
         public void Dispose()
         {
+            using var lease = AcquireEngines();
+            _disposed = true;
             FirstEngine?.Dispose();
             FirstEngine = null;
-            for (int i = 0; i < Engines.Length; i++)
-            {
-                Engines[i]?.Dispose();
-                Engines[i] = null;
-            }
+            foreach (var engine in Engines) engine.Dispose();
+            Engines = Array.Empty<TesseractEngine>();
             NumbersOnlyEngine?.Dispose();
             NumbersOnlyEngine = null;
         }

@@ -30,22 +30,25 @@ namespace WFInfo.Linux
 
         private static SearchItWindow _searchItWindow;
         private static volatile bool _snapItActive;
-        public static void ClearSnapItActive() => _snapItActive = false;
+        private static int _snapItStarting;
+        private static void ClearSnapIt()
+        {
+            Interlocked.Exchange(ref _nativeSnapItScreenshot, null)?.Dispose();
+            _snapItActive = false;
+        }
         private static SkiaSharp.SKBitmap _nativeSnapItScreenshot;
         /// <summary>Handle selection or cancellation from the native SnapIt overlay.</summary>
         private static void HandleNativeSnapItResult(VulkanLayerService.SnapItResult result)
         {
-            _snapItActive = false;
-
             if (result.Cancelled)
             {
                 AppMain.AddLog("Native SnapIt cancelled");
-                var shot = System.Threading.Interlocked.Exchange(ref _nativeSnapItScreenshot, null);
-                shot?.Dispose();
+                ClearSnapIt();
                 return;
             }
 
-            var screenshot = System.Threading.Interlocked.Exchange(ref _nativeSnapItScreenshot, null);
+            var screenshot = Interlocked.Exchange(ref _nativeSnapItScreenshot, null);
+            _snapItActive = false;
             if (screenshot == null)
             {
                 AppMain.AddLog("Native SnapIt: screenshot was null");
@@ -100,30 +103,38 @@ namespace WFInfo.Linux
 
         private static void TriggerSnapIt()
         {
-            if (_snapItActive) return;
-
-            var screenshot = OCR.CaptureScreenshot();
-            if (screenshot == null)
+            if (Interlocked.CompareExchange(ref _snapItStarting, 1, 0) != 0) return;
+            try
             {
-                if (_vulkanLayer?.IsStale != true)
-                    AppMain.StatusUpdate("Screenshot failed", 1);
-                return;
-            }
+                if (_snapItActive) return;
 
-            if (_vulkanLayer == null)
-            {
-                AppMain.StatusUpdate("Vulkan layer not available", 1);
-                screenshot.Dispose();
-                return;
-            }
+                var screenshot = OCR.CaptureScreenshot();
+                if (screenshot == null)
+                {
+                    if (_vulkanLayer?.IsStale != true)
+                        AppMain.StatusUpdate("Screenshot failed", 1);
+                    return;
+                }
 
-            AppMain.AddLog("Snap-It triggered");
-            var old = System.Threading.Interlocked.Exchange(ref _nativeSnapItScreenshot, screenshot);
-            old?.Dispose();
-            var windowSvc = Services.GetRequiredService<IWindowInfoService>();
-            var win = windowSvc.Window;
-            _snapItActive = true;
-            _vulkanLayer.StartSnapIt(win.Width, win.Height);
+                if (_vulkanLayer == null)
+                {
+                    AppMain.StatusUpdate("Vulkan layer not available", 1);
+                    screenshot.Dispose();
+                    return;
+                }
+
+                AppMain.AddLog("Snap-It triggered");
+                var old = System.Threading.Interlocked.Exchange(ref _nativeSnapItScreenshot, screenshot);
+                old?.Dispose();
+                var windowSvc = Services.GetRequiredService<IWindowInfoService>();
+                var win = windowSvc.Window;
+                _snapItActive = true;
+                if (!_vulkanLayer.StartSnapIt(win.Width, win.Height))
+                    ClearSnapIt();
+                else if (!_snapItActive)
+                    _vulkanLayer.CancelSnapIt();
+            }
+            finally { Interlocked.Exchange(ref _snapItStarting, 0); }
         }
 
         private static VerifyCountWindow _verifyCountWindow;
@@ -137,7 +148,7 @@ namespace WFInfo.Linux
         }
         private static int _nextSnapItPanelId = 4; // 0-3 reserved for reward panels
 
-        private static volatile bool _nativeRewardsDisplaying;
+        private static RewardSelection _displayedRewardSelection;
         private static CancellationTokenSource _rewardDisplayCts;
 
         private const int MinutesTillAfk = 7; // minutes idle before setting market status to invisible
@@ -661,19 +672,25 @@ namespace WFInfo.Linux
         {
             var settings = ApplicationSettings.GlobalReadonlySettings;
 
+            OCR.OnRewardsDisplayStarting += selection =>
+            {
+                _rewardData.Clear();
+                Volatile.Write(ref _displayedRewardSelection, selection);
+            };
+
             OCR.OnRewardDisplay += (partNumber, name, plat, setPlat, ducats, volume,
                 vaulted, mastered, owned, extra, hideInfo, snapIt, highlight) =>
             {
                 AppMain.AddLog($"OnRewardDisplay fired: part={partNumber}, name={name}, plat={plat}, ducats={ducats}, display={settings.Display}");
 
-                if (partNumber == 0)
-                    _rewardData.Clear();
+                if (name == null && settings.Display == Display.Overlay)
+                    _vulkanLayer?.HideOverlay(partNumber);
 
                 _rewardData[partNumber] = (name, plat ?? "0", setPlat, ducats ?? "0", volume ?? "", owned ?? "", vaulted, mastered, hideInfo, snapIt, highlight);
 
                 if (settings.Display == Display.Window)
                 {
-                    RewardWindow.Instance.LoadPart(partNumber, name, plat ?? "0",
+                    RewardWindow.Instance.LoadPart(partNumber, name ?? "Unreadable reward", plat ?? "0",
                         setPlat ?? "", ducats ?? "0", volume ?? "", vaulted, mastered,
                         owned ?? "", hideInfo, highlight);
                 }
@@ -681,19 +698,16 @@ namespace WFInfo.Linux
 
             OCR.OnOverlayDisplay += (partNumber, width, x, y, delay) =>
             {
-                _nativeRewardsDisplaying = true;
+                var selection = Volatile.Read(ref _displayedRewardSelection);
                 _rewardDisplayCts?.Cancel();
                 _rewardDisplayCts = new CancellationTokenSource();
                 var token = _rewardDisplayCts.Token;
                 Task.Delay(delay + 2000, token).ContinueWith(_ =>
-                    _nativeRewardsDisplaying = false,
+                    Interlocked.CompareExchange(ref _displayedRewardSelection, null, selection),
                     TaskContinuationOptions.OnlyOnRanToCompletion);
 
                 if (settings.Display != Display.Overlay)
                     return;
-
-                if (partNumber == 0)
-                    Dispatcher.UIThread.Post(() => RewardWindow.DismissIfOpen());
 
                 if (!_rewardData.TryGetValue(partNumber, out var data))
                 {
@@ -744,6 +758,13 @@ namespace WFInfo.Linux
             {
                 if (settings.Display == Display.Window)
                     RewardWindow.Instance.FinalizeDisplay();
+                else if (settings.Display == Display.Overlay)
+                {
+                    RewardWindow.DismissIfOpen();
+                    // A smaller new reward screen must not leave old panels visible.
+                    for (int slot = _rewardData.Count; slot < 4; slot++)
+                        _vulkanLayer?.HideOverlay(slot);
+                }
             };
 
             OCR.OnClipboardCopy += (text) =>
@@ -782,8 +803,8 @@ namespace WFInfo.Linux
 
                     if (_snapItActive)
                     {
-                        _snapItActive = false;
-                        _vulkanLayer?.CancelSnapIt();
+                        if (_vulkanLayer?.CancelSnapIt() != true)
+                            ClearSnapIt();
                         return;
                     }
 
@@ -811,7 +832,7 @@ namespace WFInfo.Linux
                             AppMain.AddLog("Delete + activation: dismissing overlays");
                             HideNativeOverlays();
                             Dispatcher.UIThread.Post(() => RewardWindow.DismissIfOpen());
-                            _nativeRewardsDisplaying = false;
+                            Volatile.Write(ref _displayedRewardSelection, null);
                             AppMain.StatusUpdate("Overlays dismissed", 1);
                             return;
                         }
@@ -910,16 +931,19 @@ namespace WFInfo.Linux
                 {
                     _latestActive = DateTime.UtcNow.AddMinutes(MinutesTillAfk);
 
-                    if (e.Button == VirtualMouseButton.Left && _nativeRewardsDisplaying)
+                    var selection = Volatile.Read(ref _displayedRewardSelection);
+                    if (e.Button == VirtualMouseButton.Left && selection != null)
                     {
                         if (settings.Display != Display.Overlay && !settings.AutoList && !settings.AutoCSV && !settings.AutoCount)
                         {
-                            _nativeRewardsDisplaying = false;
+                            Interlocked.CompareExchange(ref _displayedRewardSelection, null, selection);
                             return;
                         }
 
-                        Task.Run(() =>
+                        if (!selection.TryReserveClick(out long reservation)) return;
+                        _ = Task.Run(() =>
                         {
+                            int index = -1;
                             try
                             {
                                 var capture = Services?.GetService<ILogCapture>() as FileLogCapture;
@@ -932,15 +956,14 @@ namespace WFInfo.Linux
 
                                 var cursorPos = GetCursorPosition();
                                 if (cursorPos == null) return;
-                                int index = OCR.GetSelectedReward(cursorPos.Value.X, cursorPos.Value.Y);
+                                index = selection.HitTest(cursorPos.Value.X, cursorPos.Value.Y);
                                 AppMain.AddLog("Chosen reward index: " + index);
-                                if (index < 0) return;
-                                AppMain.dataBase.SelectedRewardIndex = (short)index;
                             }
                             catch (Exception ex)
                             {
                                 AppMain.AddLog($"Reward selection failed: {ex.Message}");
                             }
+                            finally { selection.CompleteClick(reservation, index); }
                         });
                         return;
                     }
@@ -1077,9 +1100,9 @@ namespace WFInfo.Linux
         {
             var settings = ApplicationSettings.GlobalReadonlySettings;
 
-            AppMain.dataBase.OnSessionEnd += (rewards, selectedIdx) =>
+            AppMain.dataBase.OnSessionEnd += (rewards, selectedIdx, selection) =>
             {
-                _nativeRewardsDisplaying = false;
+                Interlocked.CompareExchange(ref _displayedRewardSelection, null, selection);
 
                 Task.Run(async () =>
                 {
@@ -1100,7 +1123,7 @@ namespace WFInfo.Linux
                                 csv += DateTime.UtcNow.ToString("yyyy-MM-dd HH-mm-ssff", _csvCulture) + "," + selectedIdx;
                                 for (int i = 0; i < 4; i++)
                                 {
-                                    if (i < screen.Count)
+                                    if (i < screen.Count && !string.IsNullOrEmpty(screen[i]))
                                     {
                                         string itemName = screen[i];
                                         string plat = "0";
@@ -1150,12 +1173,14 @@ namespace WFInfo.Linux
 
                     if (settings.AutoList)
                     {
-                        bool jwtOk = AppMain.dataBase.IsJwtLoggedIn() && await AppMain.dataBase.IsJWTvalid();
-                        if (!jwtOk)
+                        var session = await AppMain.dataBase.CheckMarketSession();
+                        if (session != Data.MarketSessionState.Valid)
                         {
-                            AppMain.dataBase.Disconnect();
-                            AppMain.AddLog("AutoList: Not logged in or JWT expired, disconnected");
-                            AppMain.StatusUpdate("AutoList requires warframe.market login", 1);
+                            AppMain.AddLog($"AutoList skipped: {session}");
+                            if (session == Data.MarketSessionState.Unavailable)
+                                AppMain.StatusUpdate("AutoList skipped: warframe.market unavailable", 1);
+                            else
+                                AppMain.StatusUpdate("AutoList requires warframe.market login", 1);
                         }
                         else
                         {

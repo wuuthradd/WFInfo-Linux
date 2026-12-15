@@ -129,10 +129,7 @@ namespace WFInfo
             }
         }
 
-        private static int numberOfRewardsDisplayed;
-
         public const int SCALING_LIMIT = 100;
-        private static readonly object _firstEngineLock = new object();
         private static int _processingActive;
         public static bool processingActive
         {
@@ -141,13 +138,9 @@ namespace WFInfo
         }
         /// <summary>UTC ticks of the last successful ProcessRewardScreen call.</summary>
         public static long LastRewardProcessedTicks;
-        private static List<string> _lastProcessedRewards = new List<string>();
 
-        private static SKBitmap bigScreenshot;
         private static SKBitmap partialScreenshot;
 
-
-        private static string[] firstChecks;
 
         private static string timestamp;
         private static string clipboard;
@@ -169,8 +162,9 @@ namespace WFInfo
 
         public static event Action<int, string, string, string, string, string, bool, bool, string, string, bool, bool, string> OnRewardDisplay;
         public static event Action<int, int, int, int, int> OnOverlayDisplay;
+        public static event Action<RewardSelection> OnRewardsDisplayStarting;
         public static event Action OnRewardsDoneDisplaying;
-        public static event Action<List<string>> OnRewardsProcessed;
+        public static event Action<List<string>, RewardSelection> OnRewardsProcessed;
         public static event Action<string> OnClipboardCopy;
 
         public static void Init(ITesseractService tesseractService, ISoundPlayer soundPlayer,
@@ -211,236 +205,208 @@ namespace WFInfo
                 return false;
             }
 
-            var primeRewards = new List<string>();
-            AppMain.StatusUpdate("Processing...", 0);
-            AppMain.AddLog("----  Triggered Reward Screen Processing  ------------------------------------------------------------------");
-
-            DateTime time = DateTime.UtcNow;
-            timestamp = time.ToString("yyyy-MM-dd HH-mm-ssff", AppMain.culture);
-            var watch = new Stopwatch();
-            watch.Start();
-            long start = watch.ElapsedMilliseconds;
-
-            List<SKBitmap> parts;
-
-            bool ownsScreenshot = (file == null);
-            if (file != null)
+            try
             {
-                bigScreenshot?.Dispose();
-                bigScreenshot = file;
-            }
-            else
-            {
-                var screenshot = CaptureScreenshot();
-                if (screenshot == null)
+                AppMain.StatusUpdate("Processing...", 0);
+                AppMain.AddLog("----  Triggered Reward Screen Processing  ------------------------------------------------------------------");
+
+                timestamp = DateTime.UtcNow.ToString("yyyy-MM-dd HH-mm-ssff", AppMain.culture);
+                var watch = Stopwatch.StartNew();
+                long start = watch.ElapsedMilliseconds;
+
+                List<SKBitmap> parts;
+                double rewardScale;
+                RewardSlotLayout layout;
+                try
                 {
-                    AppMain.AddLog("Processing failed: Screenshot failed");
-                    processingActive = false;
+                    // A supplied image is borrowed from the caller, not owned by OCR.
+                    using var captured = file == null ? CaptureScreenshot() : null;
+                    var screenshot = file ?? captured;
+                    if (screenshot == null)
+                    {
+                        AppMain.AddLog("Processing failed: Screenshot failed");
+                        return false;
+                    }
+                    parts = ExtractPartBoxAutomatically(out rewardScale, out _, out layout, screenshot);
+                    // Cache the final value for theme probes, not the intermediate search
+                    // values. SnapIt can update this hint while we recognize the rewards.
+                    uiScaling = rewardScale;
+                }
+                catch (Exception e)
+                {
+                    Debug.WriteLine(e);
                     return false;
                 }
-                bigScreenshot?.Dispose();
-                bigScreenshot = screenshot;
-            }
 
-            try
-            {
-                parts = ExtractPartBoxAutomatically(out uiScaling, out _, bigScreenshot);
-            }
-            catch (Exception e)
-            {
-                partialScreenshot?.Dispose();
-                partialScreenshot = null;
-                processingActive = false;
-                Debug.WriteLine(e);
-                return false;
-            }
-            finally
-            {
-                if (ownsScreenshot)
-                    bigScreenshot?.Dispose();
-                bigScreenshot = null;
-            }
-
-            int engineCount = Math.Min(parts.Count, _tesseractService.Engines.Length);
-            firstChecks = new string[parts.Count];
-            Task[] tasks = new Task[engineCount];
-            for (int i = 0; i < engineCount; i++)
-            {
-                int tempI = i;
-                tasks[i] = Task.Run(() => { firstChecks[tempI] = GetTextFromImage(parts[tempI], _tesseractService.Engines[tempI]); });
-            }
-            try
-            {
-                Task.WaitAll(tasks);
-            }
-            finally
-            {
-                foreach (var part in parts) part?.Dispose();
-            }
-            for (int i = engineCount; i < parts.Count; i++)
-            {
-                firstChecks[i] = GetTextFromImage(parts[i], _tesseractService.Engines[0]);
-            }
-
-            firstChecks = firstChecks.Where(s => !string.IsNullOrEmpty(s) && PartNameValid(s)).ToArray();
-            if (firstChecks.Length == 0)
-            {
-                partialScreenshot?.Dispose();
-                partialScreenshot = null;
-                processingActive = false;
-                AppMain.AddLog("Couldn't find rewards, processing time: " + (watch.ElapsedMilliseconds - start) + " ms");
-                AppMain.StatusUpdate("Couldn't find any rewards to display", 2);
-                return false;
-            }
-
-            double bestPlat = 0;
-            int bestDucat = 0;
-            int bestPlatItem = 0;
-            int bestDucatItem = 0;
-            List<int> unownedItems = new List<int>();
-
-            try
-            {
-                if (firstChecks.Length > 0)
+                var primeRewards = new string[layout.Count];
+                var firstChecks = new string[layout.Count];
+                try
                 {
-                    numberOfRewardsDisplayed = firstChecks.Length;
-                    clipboard = string.Empty;
-                    int width = (int)(pixleRewardWidth * _window.ScreenScaling * uiScaling) + 10;
-                    int startX = _window.Center.X - width / 2 + (int)(width * 0.004);
-                    if (firstChecks.Length % 2 == 1) startX += width / 8;
-                    if (firstChecks.Length <= 2) startX += 2 * (width / 8);
-                    int overWid = (int)(width / 4.1);
-                    int startY = (int)(_window.Center.Y - 20 * _window.ScreenScaling * uiScaling);
-                    int partNumber = 0;
-                    bool hideRewardInfo = false;
-                    var pendingParts = new List<(int pn, string name, string plat, string setPlat, string ducats, string volume,
-                        bool vaulted, bool mastered, string owned, bool hideInfo)>();
-
-                    if (AppMain.dataBase?.marketData == null)
+                    var service = _tesseractService;
+                    using var lease = service.AcquireEngines();
+                    var engines = service.Engines;
+                    if (engines.Length == 0) return false;
+                    int engineCount = Math.Min(layout.Count, engines.Length);
+                    var tasks = new Task[engineCount];
+                    for (int i = 0; i < engineCount; i++)
                     {
-                        AppMain.AddLog("Processing failed: Market data not yet loaded");
-                        return false;
+                        int slot = i;
+                        tasks[i] = Task.Run(() =>
+                            firstChecks[slot] = GetTextFromImage(parts[layout.FirstCrop + slot], engines[slot]));
                     }
-
-                    for (int i = 0; i < firstChecks.Length; i++)
-                    {
-                        string part = firstChecks[i];
-                        string correctName = AppMain.dataBase.GetPartName(part, out int proximity, false, out _);
-
-                        if (proximity == 9999 || proximity > GetMaxAllowedLevenshteinDistance(part.Length) || string.IsNullOrEmpty(correctName))
-                        {
-                            AppMain.AddLog($"Rejected junk match: '{part}' with distance {proximity}");
-                            continue;
-                        }
-
-                        string primeSetName = Data.GetSetName(correctName);
-                        JObject job = (JObject)AppMain.dataBase.marketData.GetValue(correctName);
-                        JObject primeSet = (JObject)AppMain.dataBase.marketData.GetValue(primeSetName);
-
-                        if (job == null || job["ducats"] == null)
-                        {
-                            AppMain.AddLog($"MARKET DATA: No data found for '{correctName}', skipping");
-                            continue;
-                        }
-
-                        string ducats = job["ducats"].ToObject<string>();
-                        if (!int.TryParse(ducats, NumberStyles.Integer, AppMain.culture, out int ducatValue) || ducatValue == 0)
-                            hideRewardInfo = true;
-
-                        if (AppMain.dataBase.IsIgnoredItem(correctName) || AppMain.dataBase.IsIgnoredItem(part))
-                            hideRewardInfo = true;
-
-                        primeRewards.Add(correctName);
-                        string plat = job["plat"].ToObject<string>();
-                        string primeSetPlat = primeSet != null ? (string)primeSet["plat"] : null;
-                        if (!double.TryParse(plat, styles, AppMain.culture, out double platinum))
-                            platinum = 0;
-                        string volume = job["volume"].ToObject<string>();
-                        bool vaulted = SafeCall(() => AppMain.dataBase.IsPartVaulted(correctName), false, "IsPartVaulted", correctName);
-                        bool mastered = SafeCall(() => AppMain.dataBase.IsPartMastered(correctName), false, "IsPartMastered", correctName);
-                        string partsOwned = SafeCall(() => AppMain.dataBase.PartsOwned(correctName), "0", "PartsOwned", correctName);
-                        string partsCount = SafeCall(() => AppMain.dataBase.PartsCount(correctName), "0", "PartsCount", correctName);
-                        int duc = ducatValue;
-
-                        if (platinum >= bestPlat)
-                        {
-                            bestPlat = platinum; bestPlatItem = partNumber;
-                            if (duc >= bestDucat) { bestDucat = duc; bestDucatItem = partNumber; }
-                        }
-                        if (duc > bestDucat) { bestDucat = duc; bestDucatItem = partNumber; }
-                        int.TryParse(partsOwned, System.Globalization.NumberStyles.Integer, AppMain.culture, out int ownedVal);
-                        int.TryParse(partsCount, System.Globalization.NumberStyles.Integer, AppMain.culture, out int countVal);
-                        if (duc > 0 && !mastered && ownedVal < countVal)
-                            unownedItems.Add(partNumber);
-
-                        if (platinum > 0)
-                        {
-                            if (!string.IsNullOrEmpty(clipboard)) clipboard += "-  ";
-                            string localizedName = AppMain.dataBase.GetLocalizedNameForClipboard(correctName);
-                            localizedName = AppMain.dataBase.RemoveBlueprintTerms(localizedName);
-                            clipboard += "[" + localizedName + "]: " + plat + ":platinum: ";
-                            if (primeSetPlat != null) clipboard += "Set: " + primeSetPlat + ":platinum: ";
-                            if (_settings.ClipboardVaulted)
-                            {
-                                clipboard += ducats + ":ducats:";
-                                if (vaulted) clipboard += "(V)";
-                            }
-                        }
-                        pendingParts.Add((partNumber, correctName, plat, primeSetPlat, ducats, volume,
-                            vaulted, mastered, $"{partsOwned} / {partsCount}", hideRewardInfo));
-                        partNumber++;
-                        hideRewardInfo = false;
-                    }
-
-                    if (!string.IsNullOrEmpty(clipboard))
-                        clipboard += _settings.ClipboardTemplate;
-
-                    if (partNumber == 0)
-                    {
-                        _lastProcessedRewards.Clear();
-                        AppMain.AddLog("Processing failed: All items rejected as junk");
-                        return false;
-                    }
-
-                    // Compute highlight per part: plat > ducat > owned
-                    var highlights = new string[partNumber];
-                    if (_settings.HighlightRewards)
-                    {
-                        foreach (int idx in unownedItems)
-                            if (idx < partNumber) highlights[idx] = "owned";
-                        if (bestDucatItem < partNumber) highlights[bestDucatItem] = "ducat";
-                        if (bestPlatItem < partNumber) highlights[bestPlatItem] = "plat";
-                    }
-
-                    var end = watch.ElapsedMilliseconds;
-                    AppMain.StatusUpdate("Completed processing (" + (end - start) + "ms)", 0);
-
-                    AppMain.RunOnUIThread(() =>
-                    {
-                        foreach (var (pn, name, pl, setPl, duc, vol, vault, mast, ownedStr, hide) in pendingParts)
-                        {
-                            string hl = pn < highlights.Length ? highlights[pn] : null;
-                            OnRewardDisplay?.Invoke(pn, name, pl, setPl, duc, vol,
-                                vault, mast, ownedStr, "", hide, false, hl);
-                            OnOverlayDisplay?.Invoke(pn, overWid,
-                                startX + width / 4 * pn + _settings.OverlayXOffsetValue,
-                                startY + _settings.OverlayYOffsetValue,
-                                _settings.Delay);
-                        }
-                        OnRewardsDoneDisplaying?.Invoke();
-                    });
-                    AppMain.AddLog("Total Processing Time " + (end - start) + " ms");
-                    watch.Stop();
-
-                    if (primeRewards.Count > 0)
-                    {
-                        _lastProcessedRewards = new List<string>(primeRewards);
-                        OnRewardsProcessed?.Invoke(primeRewards);
-                    }
-
-                    if (_settings.Clipboard && !string.IsNullOrEmpty(clipboard))
-                        OnClipboardCopy?.Invoke(clipboard);
+                    Task.WaitAll(tasks);
+                    for (int i = engineCount; i < layout.Count; i++)
+                        firstChecks[i] = GetTextFromImage(parts[layout.FirstCrop + i], engines[0]);
                 }
+                finally
+                {
+                    foreach (var part in parts) part?.Dispose();
+                }
+
+                double bestPlat = 0;
+                int bestDucat = 0;
+                int bestPlatItem = -1;
+                int bestDucatItem = -1;
+                List<int> unownedItems = new List<int>();
+
+                clipboard = string.Empty;
+                var window = _window.Window;
+                var center = _window.Center;
+                var scale = _window.ScreenScaling * rewardScale;
+                int hitWidth = (int)(pixleRewardWidth * scale);
+                int width = hitWidth + 10;
+                int overWid = (int)(width / 4.1);
+                int startY = (int)(center.Y - 20 * scale);
+                var pendingParts = new List<(int pn, string name, string plat, string setPlat, string ducats, string volume,
+                    bool vaulted, bool mastered, string owned, bool hideInfo)>();
+
+                if (AppMain.dataBase?.marketData == null)
+                {
+                    AppMain.AddLog("Processing failed: Market data not yet loaded");
+                    return false;
+                }
+
+                for (int partNumber = 0; partNumber < firstChecks.Length; partNumber++)
+                {
+                    string part = firstChecks[partNumber];
+                    if (string.IsNullOrEmpty(part) || !PartNameValid(part)) continue;
+                    string correctName = AppMain.dataBase.GetPartName(part, out int proximity, false, out _);
+
+                    if (proximity == 9999 || proximity > GetMaxAllowedLevenshteinDistance(part.Length) || string.IsNullOrEmpty(correctName))
+                    {
+                        AppMain.AddLog($"Rejected junk match: '{part}' with distance {proximity}");
+                        continue;
+                    }
+
+                    string primeSetName = Data.GetSetName(correctName);
+                    JObject job = (JObject)AppMain.dataBase.marketData.GetValue(correctName);
+                    JObject primeSet = (JObject)AppMain.dataBase.marketData.GetValue(primeSetName);
+
+                    if (job == null || job["ducats"] == null)
+                    {
+                        AppMain.AddLog($"MARKET DATA: No data found for '{correctName}', skipping");
+                        continue;
+                    }
+
+                    bool hideRewardInfo = false;
+                    string ducats = job["ducats"].ToObject<string>();
+                    if (!int.TryParse(ducats, NumberStyles.Integer, AppMain.culture, out int ducatValue) || ducatValue == 0)
+                        hideRewardInfo = true;
+
+                    if (AppMain.dataBase.IsIgnoredItem(correctName) || AppMain.dataBase.IsIgnoredItem(part))
+                        hideRewardInfo = true;
+
+                    primeRewards[partNumber] = correctName;
+                    string plat = job["plat"].ToObject<string>();
+                    string primeSetPlat = primeSet != null ? (string)primeSet["plat"] : null;
+                    if (!double.TryParse(plat, styles, AppMain.culture, out double platinum))
+                        platinum = 0;
+                    string volume = job["volume"].ToObject<string>();
+                    bool vaulted = SafeCall(() => AppMain.dataBase.IsPartVaulted(correctName), false, "IsPartVaulted", correctName);
+                    bool mastered = SafeCall(() => AppMain.dataBase.IsPartMastered(correctName), false, "IsPartMastered", correctName);
+                    string partsOwned = SafeCall(() => AppMain.dataBase.PartsOwned(correctName), "0", "PartsOwned", correctName);
+                    string partsCount = SafeCall(() => AppMain.dataBase.PartsCount(correctName), "0", "PartsCount", correctName);
+                    int duc = ducatValue;
+
+                    if (platinum >= bestPlat)
+                    {
+                        bestPlat = platinum; bestPlatItem = partNumber;
+                        if (duc >= bestDucat) { bestDucat = duc; bestDucatItem = partNumber; }
+                    }
+                    if (duc > bestDucat) { bestDucat = duc; bestDucatItem = partNumber; }
+                    int.TryParse(partsOwned, System.Globalization.NumberStyles.Integer, AppMain.culture, out int ownedVal);
+                    int.TryParse(partsCount, System.Globalization.NumberStyles.Integer, AppMain.culture, out int countVal);
+                    if (duc > 0 && !mastered && ownedVal < countVal)
+                        unownedItems.Add(partNumber);
+
+                    if (platinum > 0)
+                    {
+                        if (!string.IsNullOrEmpty(clipboard)) clipboard += "-  ";
+                        string localizedName = AppMain.dataBase.GetLocalizedNameForClipboard(correctName);
+                        localizedName = AppMain.dataBase.RemoveBlueprintTerms(localizedName);
+                        clipboard += "[" + localizedName + "]: " + plat + ":platinum: ";
+                        if (primeSetPlat != null) clipboard += "Set: " + primeSetPlat + ":platinum: ";
+                        if (_settings.ClipboardVaulted)
+                        {
+                            clipboard += ducats + ":ducats:";
+                            if (vaulted) clipboard += "(V)";
+                        }
+                    }
+                    pendingParts.Add((partNumber, correctName, plat, primeSetPlat, ducats, volume,
+                        vaulted, mastered, $"{partsOwned} / {partsCount}", hideRewardInfo));
+                }
+
+                if (!string.IsNullOrEmpty(clipboard))
+                    clipboard += _settings.ClipboardTemplate;
+
+                if (pendingParts.Count == 0)
+                {
+                    AppMain.AddLog("Processing failed: All items rejected as junk");
+                    return false;
+                }
+
+                // Compute highlight per part: plat > ducat > owned
+                var highlights = new string[layout.Count];
+                if (_settings.HighlightRewards)
+                {
+                    foreach (int idx in unownedItems)
+                        highlights[idx] = "owned";
+                    if (bestDucatItem >= 0) highlights[bestDucatItem] = "ducat";
+                    if (bestPlatItem >= 0) highlights[bestPlatItem] = "plat";
+                }
+
+                var end = watch.ElapsedMilliseconds;
+                AppMain.StatusUpdate("Completed processing (" + (end - start) + "ms)", 0);
+
+                var selection = new RewardSelection(layout, window, hitWidth,
+                    window.Height / 2 - (int)(pixleRewardYDisplay * scale), (int)(pixleRewardHeight * scale));
+                OnRewardsProcessed?.Invoke(primeRewards.ToList(), selection);
+
+                AppMain.RunOnUIThread(() =>
+                {
+                    OnRewardsDisplayStarting?.Invoke(selection);
+                    for (int slot = 0; slot < layout.Count; slot++)
+                    {
+                        var part = pendingParts.Find(p => p.pn == slot);
+                        if (part.name == null)
+                        {
+                            OnRewardDisplay?.Invoke(slot, null, null, null, null, null,
+                                false, false, "", "", true, false, null);
+                            continue;
+                        }
+                        OnRewardDisplay?.Invoke(slot, part.name, part.plat, part.setPlat, part.ducats,
+                            part.volume, part.vaulted, part.mastered, part.owned, "", part.hideInfo, false, highlights[slot]);
+                        OnOverlayDisplay?.Invoke(slot, overWid,
+                            layout.GetLeft(center.X, width, slot) + (int)(width * 0.004) + _settings.OverlayXOffsetValue,
+                            startY + _settings.OverlayYOffsetValue, _settings.Delay);
+                    }
+                    OnRewardsDoneDisplaying?.Invoke();
+                });
+                AppMain.AddLog("Total Processing Time " + (end - start) + " ms");
+                watch.Stop();
+
+                if (_settings.Clipboard && !string.IsNullOrEmpty(clipboard))
+                    OnClipboardCopy?.Invoke(clipboard);
 
                 if (_settings.IsLightSelected && clipboard?.Length > 3)
                     _soundPlayer?.Play();
@@ -464,92 +430,6 @@ namespace WFInfo
                 processingActive = false;
                 TrimNativeHeap();
             }
-        }
-
-        public static int GetSelectedReward(int clickX, int clickY)
-        {
-            clickX -= _window.Window.Left;
-            clickY -= _window.Window.Top;
-            var width = _window.Window.Width;
-            var height = _window.Window.Height;
-
-            var scale = _window.ScreenScaling * uiScaling;
-            var cardWidth = (int)(pixleRewardWidth * scale);
-            var cardHeight = (int)(pixleRewardHeight * scale);
-            var cardLeft = (width / 2) - (cardWidth / 2);
-            var cardTop = (height / 2) - (int)(pixleRewardYDisplay * scale);
-            var margin = 20;
-            var selRect = new SKRectI(cardLeft - margin, cardTop - margin, cardLeft + cardWidth + margin, cardTop + cardHeight + margin);
-            var midHeight = cardTop + cardHeight / 2;
-            var length = cardWidth / 8;
-
-            if (_settings.Debug)
-            {
-                AppMain.AddLog($"GetSelectedReward: click=({clickX},{clickY}) window={width}x{height} screenScaling={_window.ScreenScaling:F2} uiScaling={uiScaling:F2} rewards={numberOfRewardsDisplayed}");
-                AppMain.AddLog($"GetSelectedReward: selRect=({selRect.Left},{selRect.Top},{selRect.Right},{selRect.Bottom}) cardWidth={cardWidth} cardLeft={cardLeft}");
-            }
-
-            if (!selRect.Contains(clickX, clickY))
-                return -1;
-
-            var primeRewardIndex = 0;
-
-            if (numberOfRewardsDisplayed == 1)
-            {
-                primeRewardIndex = 0;
-            }
-            else if (numberOfRewardsDisplayed != 3)
-            {
-                var points = new (int x, int y)[] {
-                    (cardLeft + length, midHeight),
-                    (cardLeft + 3 * length, midHeight),
-                    (cardLeft + 5 * length, midHeight),
-                    (cardLeft + 7 * length, midHeight)
-                };
-                if (_settings.Debug)
-                    AppMain.AddLog($"GetSelectedReward: centers=({points[0].x},{points[1].x},{points[2].x},{points[3].x}) midY={midHeight} boundaries=({(points[0].x + points[1].x) / 2},{(points[1].x + points[2].x) / 2},{(points[2].x + points[3].x) / 2})");
-                var lowestDist = int.MaxValue;
-                for (int i = 0; i < points.Length; i++)
-                {
-                    var dx = clickX - points[i].x;
-                    var dy = clickY - points[i].y;
-                    var dist = dx * dx + dy * dy;
-                    if (dist < lowestDist)
-                    {
-                        lowestDist = dist;
-                        primeRewardIndex = i;
-                    }
-                }
-                if (numberOfRewardsDisplayed == 2)
-                {
-                    if (primeRewardIndex == 1) primeRewardIndex = 0;
-                    if (primeRewardIndex >= 2) primeRewardIndex = 1;
-                }
-            }
-            else
-            {
-                var points = new (int x, int y)[] {
-                    (cardLeft + 2 * length, midHeight),
-                    (cardLeft + 4 * length, midHeight),
-                    (cardLeft + 6 * length, midHeight)
-                };
-                if (_settings.Debug)
-                    AppMain.AddLog($"GetSelectedReward: centers=({points[0].x},{points[1].x},{points[2].x}) midY={midHeight} boundaries=({(points[0].x + points[1].x) / 2},{(points[1].x + points[2].x) / 2})");
-                var lowestDist = int.MaxValue;
-                for (int i = 0; i < points.Length; i++)
-                {
-                    var dx = clickX - points[i].x;
-                    var dy = clickY - points[i].y;
-                    var dist = dx * dx + dy * dy;
-                    if (dist < lowestDist)
-                    {
-                        lowestDist = dist;
-                        primeRewardIndex = i;
-                    }
-                }
-            }
-
-            return primeRewardIndex;
         }
 
         internal static bool PartNameValid(string partName)
@@ -791,7 +671,7 @@ namespace WFInfo
         // Vertical pixel offsets (at base scale) defining text band segments for reward box detection
         private static readonly int[] TextSegments = new int[] { 2, 4, 16, 21 };
 
-        private static List<SKBitmap> ExtractPartBoxAutomatically(out double scaling, out WFtheme active, SKBitmap fullScreen)
+        private static List<SKBitmap> ExtractPartBoxAutomatically(out double scaling, out WFtheme active, out RewardSlotLayout layout, SKBitmap fullScreen)
         {
             var watch = new Stopwatch();
             watch.Start();
@@ -971,10 +851,10 @@ namespace WFInfo
             end = watch.ElapsedMilliseconds;
             AppMain.AddLog("Finished function " + (end - beginning) + "ms");
             SaveBitmap(partialScreenshot, Path.Combine(AppMain.AppPath, "debug", "PartialScreenshot" + timestamp + ".png"));
-            return FilterAndSeparatePartsFromPartBox(partialScreenshot, active);
+            return FilterAndSeparatePartsFromPartBox(partialScreenshot, active, out layout);
         }
 
-        private static List<SKBitmap> FilterAndSeparatePartsFromPartBox(SKBitmap partBox, WFtheme active)
+        private static List<SKBitmap> FilterAndSeparatePartsFromPartBox(SKBitmap partBox, WFtheme active, out RewardSlotLayout layout)
         {
             double weight = 0;
             double totalEven = 0;
@@ -1055,16 +935,37 @@ namespace WFInfo
                 playerCount = 3;
             }
 
-            List<SKBitmap> ret = new List<SKBitmap>(playerCount);
-            for (int i = 0; i < playerCount; i++)
+            var ret = new List<SKBitmap>(playerCount);
+            try
             {
-                var newBox = CropBitmap(filtered, currLeft + i * boxWidth, 0, boxWidth, boxHeight);
-                ret.Add(newBox);
-                if (_settings.Debug)
-                    SaveBitmap(newBox, Path.Combine(AppMain.AppPath, "debug", "PartBox(" + i + ") " + timestamp + ".png"));
+                for (int i = 0; i < playerCount; i++)
+                {
+                    var newBox = CropBitmap(filtered, currLeft + i * boxWidth, 0, boxWidth, boxHeight);
+                    ret.Add(newBox);
+                    if (_settings.Debug)
+                        SaveBitmap(newBox, Path.Combine(AppMain.AppPath, "debug", "PartBox(" + i + ") " + timestamp + ".png"));
+                }
+                layout = RewardSlotLayout.FromInk(playerCount, HasRewardTextInk(ret[0]), HasRewardTextInk(ret[^1]));
+                return ret;
             }
-            filtered.Dispose();
-            return ret;
+            catch
+            {
+                foreach (var part in ret) part.Dispose();
+                throw;
+            }
+            finally { filtered.Dispose(); }
+        }
+
+        private static bool HasRewardTextInk(SKBitmap crop)
+        {
+            // A single isolated pixel is enough evidence to keep this candidate. Never
+            // shift a neighbouring result based on how well the OCR read this position.
+            var pixels = crop.GetPixelSpan();
+            for (int y = 0; y < crop.Height; y++)
+                for (int x = 0; x < crop.Width; x++)
+                    if (pixels[y * crop.RowBytes + x * 4] == 0)
+                        return true;
+            return false;
         }
 
         #endregion
@@ -1620,10 +1521,12 @@ namespace WFInfo
                         }
                     }
 
-                    lock (_firstEngineLock)
+                    var service = _tesseractService;
+                    using (service.AcquireEngines())
                     {
+                        if (service.FirstEngine == null) return foundItems;
                         using (var pix = SKBitmapToPix(cloneBitmap))
-                        using (var page = _tesseractService.FirstEngine.Process(pix, PageSegMode.SingleLine))
+                        using (var page = service.FirstEngine.Process(pix, PageSegMode.SingleLine))
                         using (var iterator = page.GetIterator())
                         {
                             iterator.Begin();
@@ -1915,19 +1818,23 @@ namespace WFInfo
             }
 
             var snapTasks = new Task<List<(string, SKRectI)>>[snapThreads];
-            for (int ti = 0; ti < snapThreads; ti++)
-            {
-                int tempI = ti;
-                snapTasks[ti] = Task.Run(() =>
-                {
-                    var taskResults = new List<(string, SKRectI)>();
-                    for (int j = tempI; j < zones.Count; j += snapThreads)
-                        taskResults.AddRange(GetTextWithBoundsFromImage(_tesseractService.Engines[tempI], zones[j].bitmap, zones[j].rect.Left, zones[j].rect.Top));
-                    return taskResults;
-                });
-            }
             try
             {
+                var service = _tesseractService;
+                using var lease = service.AcquireEngines();
+                var engines = service.Engines;
+                if (engines.Length == 0) return new();
+                for (int ti = 0; ti < snapThreads; ti++)
+                {
+                    int tempI = ti;
+                    snapTasks[ti] = Task.Run(() =>
+                    {
+                        var taskResults = new List<(string, SKRectI)>();
+                        for (int j = tempI; j < zones.Count; j += snapThreads)
+                            taskResults.AddRange(GetTextWithBoundsFromImage(engines[tempI], zones[j].bitmap, zones[j].rect.Left, zones[j].rect.Top));
+                        return taskResults;
+                    });
+                }
                 Task.WaitAll(snapTasks);
             }
             finally
@@ -2320,8 +2227,11 @@ namespace WFInfo
                     var cloneBitmap = CropBitmap(filteredImageClean, labelLeft, labelTop, labelW, labelH);
                     try
                     {
+                        var service = _tesseractService;
+                        using var lease = service.AcquireEngines();
+                        if (service.NumbersOnlyEngine == null) return;
                         using (var pix = SKBitmapToPix(cloneBitmap))
-                        using (var page = _tesseractService.NumbersOnlyEngine.Process(pix, PageSegMode.SingleLine))
+                        using (var page = service.NumbersOnlyEngine.Process(pix, PageSegMode.SingleLine))
                         using (var iterator = page.GetIterator())
                         {
                             iterator.Begin();

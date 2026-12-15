@@ -22,9 +22,10 @@ namespace WFInfo.Linux.Views
         {
             foreach (var screen in rewards)
             {
-                if (screen.Count == 0) continue;
-                int idx = Math.Min(selectedIdx, screen.Count - 1);
-                _items.Add(new AutoCountItem(screen, idx));
+                var options = screen.FindAll(part => !string.IsNullOrEmpty(part));
+                if (options.Count == 0) continue;
+                string selectedPart = selectedIdx >= 0 && selectedIdx < screen.Count ? screen[selectedIdx] : null;
+                _items.Add(new AutoCountItem(options, selectedPart));
             }
         }
 
@@ -53,10 +54,7 @@ namespace WFInfo.Linux.Views
         private void AddItem_Click(object sender, RoutedEventArgs e)
         {
             if (sender is Button btn && btn.Tag is AutoCountItem item)
-            {
-                IncrementOwned(item);
-                _items.Remove(item);
-            }
+                SaveItems([item]);
         }
 
         private void DismissItem_Click(object sender, RoutedEventArgs e)
@@ -67,62 +65,75 @@ namespace WFInfo.Linux.Views
             }
         }
 
-        private void AddAll_Click(object sender, RoutedEventArgs e)
-        {
-            foreach (var item in _items)
-                IncrementOwned(item, save: false);
-
-            AppMain.dataBase?.SaveAllJSONs();
-            EquipmentWindow.ReloadIfOpen();
-            _items.Clear();
-        }
+        private void AddAll_Click(object sender, RoutedEventArgs e) => SaveItems(_items);
 
         private void DismissAll_Click(object sender, RoutedEventArgs e)
         {
             _items.Clear();
         }
 
-        private static void IncrementOwned(AutoCountItem item, bool save = true)
+        private void SaveItems(IEnumerable<AutoCountItem> items)
         {
-            string partName = item.SelectedPart;
-            if (string.IsNullOrEmpty(partName) || !partName.Contains("Prime"))
+            var pending = new List<(AutoCountItem Item, JObject Part, JToken Previous)>();
+            bool unmatched = false;
+            foreach (var item in items)
             {
-                AppMain.AddLog($"AutoCount: skipping invalid part \"{partName}\"");
-                return;
+                if (string.IsNullOrEmpty(item.SelectedPart)) continue;
+                try
+                {
+                    var part = FindPart(item.SelectedPart);
+                    if (part == null)
+                    {
+                        AppMain.AddLog($"AutoCount: part not found: {item.SelectedPart}");
+                        unmatched = true;
+                        continue;
+                    }
+                    var previous = part["owned"];
+                    int owned = previous?.ToObject<int>() ?? 0;
+                    part["owned"] = checked(owned + 1);
+                    pending.Add((item, part, previous));
+                }
+                catch (Exception ex)
+                {
+                    AppMain.AddLog($"AutoCount: failed for {item.SelectedPart}: {ex.Message}");
+                    unmatched = true;
+                }
             }
 
+            if (unmatched) AppMain.StatusUpdate("Some items could not be counted. Check the remaining rows.", 2);
+            if (pending.Count == 0) return;
             try
             {
-                // Derive prime set name and part key
-                string[] parts = partName.Split(new[] { "Prime" }, 2, StringSplitOptions.None);
-                string primeName = parts[0] + "Prime";
-                string partKey = primeName + (parts[1].Length > 10 && !parts[1].Contains("Kubrow")
-                    ? parts[1].Replace(" Blueprint", "") : parts[1]);
-
-                var eqmt = AppMain.dataBase.equipmentData[primeName];
-                if (eqmt?["parts"]?[partKey] is JObject partObj)
-                {
-                    int owned = partObj["owned"]?.ToObject<int>() ?? 0;
-                    partObj["owned"] = owned + 1;
-                    AppMain.AddLog($"AutoCount: {partKey} owned {owned} → {owned + 1}");
-
-                    if (save)
-                    {
-                        AppMain.dataBase.SaveAllJSONs();
-                        EquipmentWindow.ReloadIfOpen();
-                    }
-                }
-                else
-                {
-                    AppMain.AddLog($"AutoCount: part \"{partKey}\" not found in equipment data");
-                }
+                // Commit only the file we changed, once per click.
+                AppMain.dataBase.SaveEquipmentData();
             }
             catch (Exception ex)
             {
-                AppMain.AddLog($"AutoCount: failed for \"{partName}\": {ex.Message}");
+                // A part may occur more than once. Unwind in reverse so retry counts it once per row.
+                for (int i = pending.Count - 1; i >= 0; i--)
+                {
+                    var entry = pending[i];
+                    if (entry.Previous == null) entry.Part.Remove("owned");
+                    else entry.Part["owned"] = entry.Previous;
+                }
+                AppMain.AddLog($"AutoCount: failed to save: {ex.Message}");
                 AppMain.StatusUpdate("Failed to save item count, check logs", 2);
                 AppMain.SpawnErrorPopup(DateTime.UtcNow);
+                return;
             }
+            foreach (var entry in pending)
+                _items.Remove(entry.Item);
+            EquipmentWindow.ReloadIfOpen();
+        }
+
+        private static JObject FindPart(string partName)
+        {
+            if (!partName.Contains("Prime")) return null;
+            string[] parts = partName.Split(new[] { "Prime" }, 2, StringSplitOptions.None);
+            string primeName = parts[0] + "Prime";
+            string partKey = primeName + (parts[1].Length > 10 && !parts[1].Contains("Kubrow")
+                ? parts[1].Replace(" Blueprint", "") : parts[1]);
+            return AppMain.dataBase.equipmentData[primeName]?["parts"]?[partKey] as JObject;
         }
     }
 
@@ -143,12 +154,10 @@ namespace WFInfo.Linux.Views
 
         public event System.ComponentModel.PropertyChangedEventHandler PropertyChanged;
 
-        public AutoCountItem(List<string> options, int selectedIndex)
+        public AutoCountItem(List<string> options, string selectedPart)
         {
             Options = new List<string>(options);
-            selectedIndex = Math.Min(selectedIndex, options.Count - 1);
-            _selectedPart = selectedIndex >= 0 && selectedIndex < options.Count
-                ? options[selectedIndex] : null;
+            _selectedPart = selectedPart;
         }
     }
 }
