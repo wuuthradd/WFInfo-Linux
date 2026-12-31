@@ -2,7 +2,7 @@ name: Collect Market Data
 on:
   workflow_dispatch:
   schedule:
-    - cron: '10 * * * *'
+    - cron: '27 * * * *'
 
 permissions:
   contents: read
