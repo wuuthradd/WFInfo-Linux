@@ -79,6 +79,8 @@ namespace WFInfo.Settings
         int CF_sBMax { get; }
         int CF_sBMin { get; }
         long FixedAutoDelay { get; }
+        bool EnableMarketStatusDelay { get; }
+        long MarketStatusDelay { get; }
         bool ManualMarketStatus { get; }
         string MarketStatus { get; }
         bool WhisperNotifications { get; }
@@ -185,6 +187,8 @@ namespace WFInfo.Settings
         public int CF_sBMax { get; set; } = 255;
         public int CF_sBMin { get; set; } = 0;
         public long FixedAutoDelay { get; set; } = 500L;
+        public bool EnableMarketStatusDelay { get; set; } = false;
+        public long MarketStatusDelay { get; set; } = 5000L;
         public string IgnoredUpdate { get; set; } = null;
         public bool ManualMarketStatus { get; set; } = false;
         public string MarketStatus { get; set; } = "ingame";

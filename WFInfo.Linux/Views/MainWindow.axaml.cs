@@ -312,7 +312,7 @@ namespace WFInfo.Linux.Views
                 var settings = ApplicationSettings.GlobalSettings;
                 settings.MarketStatus = status;
                 settings.Save();
-                Task.Run(async () => await AppMain.dataBase?.SetWebsocketStatus(status));
+                _ = AppMain.dataBase?.SetManualWebsocketStatus(status);
             }
 
             switch (StatusCombo.SelectedIndex)

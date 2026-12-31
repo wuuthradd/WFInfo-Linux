@@ -249,6 +249,20 @@
                         <CheckBox x:Name="ManualMarketCheckbox" Content="Manual market status"
                                   ToolTip.Tip="Lock the current warframe.market status. When enabled, the status you selected in the main window persists across restarts."
                                   IsCheckedChanged="OnManualMarketChanged" />
+                        <CheckBox x:Name="MarketStatusDelayCheckbox" Content="Delay market status on game startup"
+                                  ToolTip.Tip="Add a delay before the market status update triggered by Warframe starting."
+                                  IsCheckedChanged="OnMarketStatusDelayChanged" />
+                        <Grid ColumnDefinitions="*,Auto" Margin="24,2,0,2">
+                            <TextBlock Text="Market status delay"
+                                    Grid.Column="0"
+                                    VerticalAlignment="Center" />
+                            <TextBox x:Name="MarketStatusDelayBox"
+                                    Grid.Column="1"
+                                    ToolTip.Tip="Extra wait in milliseconds before updating warframe.market status when Warframe starts."
+                                    ToolTip.Placement="Bottom" ToolTip.VerticalOffset="4" ToolTip.ShowDelay="400"
+                                    Width="60" HorizontalAlignment="Right"
+                                    LostFocus="OnTextBoxLostFocus" />
+                        </Grid>
                         <CheckBox x:Name="WhisperNotifCheckbox" Content="Desktop notifications for whispers"
                                   ToolTip.Tip="Show a desktop notification when someone whispers you in-game and the game is not focused."
                                   IsCheckedChanged="OnWhisperNotifChanged" />

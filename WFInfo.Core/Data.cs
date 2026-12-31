@@ -382,6 +382,7 @@ namespace WFInfo
             AppMain.AddLog("warframe.market session expired");
             AppMain.StatusUpdate("warframe.market session expired, log in again", 1);
             _intentionalDisconnect = true;
+            CancelMarketStartup();
             _authenticationCompletionSource?.TrySetResult(false);
             _authenticationCompletionSource = null;
             JWT = null;
@@ -1580,22 +1581,7 @@ namespace WFInfo
                     bool authSuccess = await AuthenticateWebSocket(socket, pending);
                     if (authSuccess)
                     {
-                        _ = Task.Delay(500).ContinueWith(async _ =>
-                        {
-                            try
-                            {
-                                string status;
-                                if (_settings?.ManualMarketStatus == true)
-                                    status = _settings.MarketStatus ?? "ingame";
-                                else
-                                    status = _process.IsRunning ? "ingame" : "online";
-                                await SendStatus(socket, status, initialRevision, initial: true);
-                            }
-                            catch (Exception ex)
-                            {
-                                AppMain.AddLog($"Failed to set initial WebSocket status: {ex.Message}");
-                            }
-                        });
+                        _ = SetInitialMarketStatus(socket, initialRevision);
                     }
                     return authSuccess;
                 }
@@ -1618,7 +1604,7 @@ namespace WFInfo
             catch { return false; }
         }
 
-        private async Task<bool> SendMessage(string msg, ClientWebSocket socket = null)
+        private async Task<bool> SendMessage(string msg, ClientWebSocket socket = null, Func<bool> current = null)
         {
             socket ??= marketSocket;
             if (socket == null || socket.State != WebSocketState.Open)
@@ -1634,7 +1620,7 @@ namespace WFInfo
                     return false;
                 }
 
-                if (socket != marketSocket || socket.State != WebSocketState.Open)
+                if (socket != marketSocket || socket.State != WebSocketState.Open || (current != null && !current()))
                     return false;
 
                 var bytes = Encoding.UTF8.GetBytes(msg);
@@ -1782,9 +1768,136 @@ namespace WFInfo
             }
         }
 
-        public async Task SetWebsocketStatus(string status)
+        // One deadline per running game, shared by process changes and websocket authentication.
+        private sealed class MarketStartup(int pid, long delay)
         {
-            int revision = Interlocked.Increment(ref _statusRevision);
+            public readonly int Pid = pid;
+            public readonly long Started = Environment.TickCount64, Delay = delay;
+            public readonly CancellationTokenSource Cancellation = new();
+            public string ManualStatus;
+            public bool Sending;
+        }
+
+        private readonly object _startupGate = new();
+        private MarketStartup _startup;
+
+        private static int LivePid(Process process)
+        {
+            try { return process != null && !process.HasExited ? process.Id : 0; }
+            catch (InvalidOperationException) { return 0; }
+        }
+
+        private string PresenceStatus(bool running, string stopped) => _settings?.ManualMarketStatus == true
+            ? _settings.MarketStatus ?? (running ? "ingame" : stopped) : running ? "ingame" : stopped;
+
+        private MarketStartup ObserveStartup(int pid)
+        {
+            lock (_startupGate)
+            {
+                if (_intentionalDisconnect || pid != LivePid(_process.Warframe)) return null;
+                if (_startup?.Pid == pid) return _startup;
+                _startup?.Cancellation.Cancel();
+                return _startup = pid == 0 ? null : new MarketStartup(pid,
+                    _settings?.EnableMarketStatusDelay == true ? Math.Max(0, _settings.MarketStatusDelay) : 0);
+            }
+        }
+
+        private bool StartupCurrent(MarketStartup startup, bool sendingIngame = false)
+        {
+            lock (_startupGate)
+            {
+                if (_intentionalDisconnect || !IsJwtLoggedIn() || _startup != startup ||
+                    LivePid(_process.Warframe) != (startup?.Pid ?? 0)) return false;
+                if (sendingIngame && startup != null) startup.Sending = true;
+                return true;
+            }
+        }
+
+        private static async Task<bool> WaitForStartup(MarketStartup startup)
+        {
+            if (startup == null || startup.ManualStatus != null) return true;
+            try
+            {
+                // Task.Delay supports up to uint.MaxValue - 1 ms per wait; retain the full configured duration.
+                long remaining;
+                while ((remaining = startup.Delay - Math.Max(0, Environment.TickCount64 - startup.Started)) > 0)
+                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(remaining, uint.MaxValue - 1L)), startup.Cancellation.Token).ConfigureAwait(false);
+                return !startup.Cancellation.IsCancellationRequested;
+            }
+            catch (OperationCanceledException) { return false; }
+        }
+
+        private async Task SetInitialMarketStatus(ClientWebSocket socket, int revision)
+        {
+            try
+            {
+                ObserveStartup(LivePid(_process.Warframe));
+                await Task.Delay(500).ConfigureAwait(false);
+                // The game may have started or changed while waiting for authentication settling.
+                var startup = ObserveStartup(LivePid(_process.Warframe));
+                string status = startup?.ManualStatus ?? PresenceStatus(startup != null, "online");
+                if (status == "ingame" && !await WaitForStartup(startup).ConfigureAwait(false)) return;
+                status = startup?.ManualStatus ?? PresenceStatus(startup != null, "online");
+                await SendStatus(socket, status, revision, initial: true,
+                    current: () => StartupCurrent(startup, status == "ingame")).ConfigureAwait(false);
+            }
+            catch (Exception ex) { AppMain.AddLog($"Failed to set initial WebSocket status: {ex.Message}"); }
+        }
+
+        public async Task OnGameMarketStatusChanged(Process process)
+        {
+            int pid = LivePid(process), revision;
+            MarketStartup startup, previous;
+            lock (_startupGate)
+            {
+                if (pid != LivePid(_process.Warframe) || _intentionalDisconnect) return;
+                revision = Volatile.Read(ref _statusRevision);
+                previous = _startup;
+                startup = ObserveStartup(pid);
+            }
+            if (!IsJwtLoggedIn() || (pid == 0 && previous?.Sending != true) ||
+                (pid != 0 && startup == null)) return;
+            string status = startup?.ManualStatus ?? PresenceStatus(pid != 0, "invisible");
+            if (status == "ingame" && !await WaitForStartup(startup).ConfigureAwait(false)) return;
+            if (!StartupCurrent(startup)) return;
+            status = startup?.ManualStatus ?? PresenceStatus(pid != 0, "invisible");
+            await SetWebsocketStatusCore(status, revision,
+                () => StartupCurrent(startup, status == "ingame")).ConfigureAwait(false);
+        }
+
+        public void CancelMarketStartup()
+        {
+            lock (_startupGate)
+            {
+                _intentionalDisconnect = true;
+                _startup?.Cancellation.Cancel();
+                _startup = null;
+                Interlocked.Increment(ref _statusRevision);
+            }
+        }
+
+        public Task SetManualWebsocketStatus(string status)
+        {
+            int revision;
+            lock (_startupGate)
+            {
+                revision = Interlocked.Increment(ref _statusRevision);
+                var startup = ObserveStartup(LivePid(_process.Warframe));
+                if (startup != null)
+                {
+                    startup.ManualStatus = status;
+                    startup.Cancellation.Cancel();
+                }
+            }
+            return SetWebsocketStatusCore(status, revision);
+        }
+
+        public Task SetWebsocketStatus(string status) =>
+            SetWebsocketStatusCore(status, Interlocked.Increment(ref _statusRevision));
+
+        private async Task SetWebsocketStatusCore(string status, int revision, Func<bool> current = null)
+        {
+            if (revision != Volatile.Read(ref _statusRevision) || (current != null && _intentionalDisconnect)) return;
             if (!IsWebSocketAuthenticated)
             {
                 AppMain.AddLog($"WebSocket not connected, reconnecting to set status {status}");
@@ -1796,30 +1909,37 @@ namespace WFInfo
                 }
             }
 
-            await SendStatus(marketSocket, status, revision).ConfigureAwait(false);
+            await SendStatus(marketSocket, status, revision, current: current).ConfigureAwait(false);
         }
 
-        private async Task SendStatus(ClientWebSocket socket, string status, int revision, bool initial = false)
+        private async Task SendStatus(ClientWebSocket socket, string status, int revision, bool initial = false, Func<bool> current = null)
         {
             await _statusGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                // Skip stale queued requests, including the delayed initial presence.
-                if (socket != marketSocket || !IsWebSocketAuthenticated || revision != Volatile.Read(ref _statusRevision))
+                bool CanSend() => socket == marketSocket && IsWebSocketAuthenticated &&
+                    revision == Volatile.Read(ref _statusRevision);
+                if (!CanSend())
                     return;
                 if (_lastStatusSocket == socket && (initial ||
                     (_lastStatusSent == status && (DateTime.UtcNow - _lastStatusUpdate).TotalMilliseconds < 500)))
+                {
+                    // A matching existing ingame status also belongs to the live session.
+                    if (_lastStatusSent == status) current?.Invoke();
                     return;
+                }
 
                 var payload = new { route = "@wfm|cmd/status/set", payload = new { status } };
-                if (await SendMessage(JsonConvert.SerializeObject(payload), socket).ConfigureAwait(false))
+                bool allowed = true;
+                if (await SendMessage(JsonConvert.SerializeObject(payload), socket,
+                    () => allowed = CanSend() && (current == null || current())).ConfigureAwait(false))
                 {
                     if (socket != marketSocket) return;
                     _lastStatusSocket = socket;
                     _lastStatusSent = status;
                     _lastStatusUpdate = DateTime.UtcNow;
                 }
-                else
+                else if (allowed)
                     AppMain.AddLog($"Failed to set websocket status to: {status}");
             }
             finally { _statusGate.Release(); }
@@ -1830,6 +1950,7 @@ namespace WFInfo
             try
             {
                 _intentionalDisconnect = true;
+                CancelMarketStartup();
 
                 // Never start a new connection just to send the final presence.
                 var closing = marketSocket;

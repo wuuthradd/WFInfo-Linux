@@ -1271,6 +1271,7 @@ namespace WFInfo.Linux
             if (System.Threading.Interlocked.Exchange(ref _cleanedUp, 1) != 0)
                 return;
 
+            try { AppMain.dataBase?.CancelMarketStartup(); } catch { }
             try { AppMain.dataBase?.DisableLogCapture(); } catch { }
             try { Services?.GetService<ILogCapture>()?.Dispose(); } catch { }
 
@@ -1559,6 +1560,9 @@ namespace WFInfo.Linux
         {
             try
             {
+                if (Volatile.Read(ref _cleanedUp) != 0) return;
+                // Presence timing is independent of Vulkan's reconnect wait.
+                var marketUpdate = AppMain.dataBase?.OnGameMarketStatusChanged(proc);
                 if (proc != null && _vulkanLayer != null)
                 {
                     await Task.Delay(2000).ConfigureAwait(false);
@@ -1588,15 +1592,7 @@ namespace WFInfo.Linux
                     });
                 }
 
-                if (proc != null && AppMain.dataBase != null && AppMain.dataBase.IsJwtLoggedIn())
-                {
-                    var settings = Services?.GetService<IReadOnlyApplicationSettings>();
-                    string status = (settings?.ManualMarketStatus == true)
-                        ? (settings.MarketStatus ?? "ingame") : "ingame";
-                    await AppMain.dataBase.SetWebsocketStatus(status);
-                    _lastMarketStatus = status;
-                    AppMain.AddLog($"Warframe detected, WFM status set to {status}");
-                }
+                if (marketUpdate != null) await marketUpdate.ConfigureAwait(false);
             }
             catch (Exception ex)
             {
