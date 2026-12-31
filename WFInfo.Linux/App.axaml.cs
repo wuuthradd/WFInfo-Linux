@@ -151,8 +151,6 @@ namespace WFInfo.Linux
         private static RewardSelection _displayedRewardSelection;
         private static CancellationTokenSource _rewardDisplayCts;
 
-        private static CancellationTokenSource? _marketStartDelayCts;
-
         private const int MinutesTillAfk = 7; // minutes idle before setting market status to invisible
         private static DateTime _latestActive = DateTime.UtcNow;
         private static bool _userAway;
@@ -1273,7 +1271,7 @@ namespace WFInfo.Linux
             if (System.Threading.Interlocked.Exchange(ref _cleanedUp, 1) != 0)
                 return;
 
-            try { CancelAndDispose(Interlocked.Exchange(ref _marketStartDelayCts, null)); } catch { }
+            try { AppMain.dataBase?.CancelMarketStartup(); } catch { }
             try { AppMain.dataBase?.DisableLogCapture(); } catch { }
             try { Services?.GetService<ILogCapture>()?.Dispose(); } catch { }
 
@@ -1562,6 +1560,9 @@ namespace WFInfo.Linux
         {
             try
             {
+                if (Volatile.Read(ref _cleanedUp) != 0) return;
+                // Presence timing is independent of Vulkan's reconnect wait.
+                var marketUpdate = AppMain.dataBase?.OnGameMarketStatusChanged(proc);
                 if (proc != null && _vulkanLayer != null)
                 {
                     await Task.Delay(2000).ConfigureAwait(false);
@@ -1591,70 +1592,12 @@ namespace WFInfo.Linux
                     });
                 }
 
-                if (proc != null && AppMain.dataBase != null && AppMain.dataBase.IsJwtLoggedIn())
-                {
-                    var settings = Services?.GetService<IReadOnlyApplicationSettings>();
-                    string status = (settings?.ManualMarketStatus == true)
-                        ? (settings.MarketStatus ?? "ingame") : "ingame";
-                    long marketStatusDelayMs = Math.Max(0L, settings?.MarketStatusDelay ?? 0L);
-
-                    var oldCts = Interlocked.Exchange(ref _marketStartDelayCts, null);
-                    CancelAndDispose(oldCts);
-
-                    if (marketStatusDelayMs > 0)
-                    {
-                        var cts = new CancellationTokenSource();
-                        _marketStartDelayCts = cts;
-                        var token = cts.Token;
-
-                        AppMain.AddLog($"Warframe detected, delaying WFM status '{status}' by {marketStatusDelayMs} ms");
-                        _ = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                await Task.Delay(TimeSpan.FromMilliseconds(marketStatusDelayMs), token).ConfigureAwait(false);
-                                if (token.IsCancellationRequested) return;
-                                if (AppMain.dataBase == null || !AppMain.dataBase.IsJwtLoggedIn()) return;
-
-                                await AppMain.dataBase.SetWebsocketStatus(status).ConfigureAwait(false);
-                                _lastMarketStatus = status;
-                                AppMain.AddLog($"Warframe detected, WFM status set to {status}");
-                            }
-                            catch (OperationCanceledException)
-                            {
-                                // Warframe closed or a newer process change canceled the delay.
-                            }
-                            catch (Exception ex)
-                            {
-                                AppMain.AddLog("Failed to set delayed WFM status: " + ex.Message);
-                            }
-                            finally
-                            {
-                                Interlocked.CompareExchange(ref _marketStartDelayCts, null, cts);
-                                cts.Dispose();
-                            }
-                        }, token);
-                    }
-                    else
-                    {
-                        await AppMain.dataBase.SetWebsocketStatus(status);
-                        _lastMarketStatus = status;
-                        AppMain.AddLog($"Warframe detected, WFM status set to {status}");
-                    }
-                }
+                if (marketUpdate != null) await marketUpdate.ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 AppMain.AddLog("Failed to update WFM status on process change: " + ex.Message);
             }
-        }
-
-        private static void CancelAndDispose(CancellationTokenSource cts)
-        {
-            if (cts == null) return;
-            try { cts.Cancel(); }
-            catch (ObjectDisposedException) { }
-            finally { cts.Dispose(); }
         }
 
         public static void OnMarketStatusChanged(string status)
@@ -1675,7 +1618,6 @@ namespace WFInfo.Linux
 
                 if (process != null && !process.IsRunning && _lastMarketStatus != "invisible")
                 {
-                    CancelAndDispose(Interlocked.Exchange(ref _marketStartDelayCts, null));
                     AppMain.dataBase.DisableLogCapture();
                     var settings = Services?.GetService<IReadOnlyApplicationSettings>();
                     if (settings != null && settings.Auto)

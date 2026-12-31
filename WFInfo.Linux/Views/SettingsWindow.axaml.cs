@@ -75,8 +75,10 @@ namespace WFInfo.Linux.Views
             EfficiencyMinBox.Text = _settings.MinimumEfficiencyValue.ToString();
             EfficiencyMaxBox.Text = _settings.MaximumEfficiencyValue.ToString();
 
-            MarketStatusDelayBox.Text = _settings.MarketStatusDelay.ToString();
             ManualMarketCheckbox.IsChecked = _settings.ManualMarketStatus;
+            MarketStatusDelayCheckbox.IsChecked = _settings.EnableMarketStatusDelay;
+            MarketStatusDelayBox.IsEnabled = _settings.EnableMarketStatusDelay;
+            MarketStatusDelayBox.Text = _settings.MarketStatusDelay.ToString();
             WhisperNotifCheckbox.IsChecked = _settings.WhisperNotifications;
             AutoTradeDoneCheckbox.IsChecked = _settings.AutoTradeDone;
 
@@ -478,6 +480,14 @@ namespace WFInfo.Linux.Views
         {
             if (_loading) return;
             _settings.ManualMarketStatus = ManualMarketCheckbox.IsChecked == true;
+            SaveSettings();
+        }
+
+        private void OnMarketStatusDelayChanged(object sender, RoutedEventArgs e)
+        {
+            if (_loading) return;
+            _settings.EnableMarketStatusDelay = MarketStatusDelayCheckbox.IsChecked == true;
+            MarketStatusDelayBox.IsEnabled = _settings.EnableMarketStatusDelay;
             SaveSettings();
         }
 
